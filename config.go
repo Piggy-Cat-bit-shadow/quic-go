@@ -152,6 +152,22 @@ func (c *Config) effectiveInitialPacketSize(resolved uint16) uint16 {
 	return clampToInitialPacketSizeCeiling(resolved, c.InitialPacketSizeCeiling)
 }
 
+// applyInitialPacketSizeCeiling lowers InitialPacketSize to the ceiling, when one is set.
+//
+// This is the one place the ordering lives. It must run AFTER every override, the ChromeParrot
+// fingerprint block included: leaving it out of that path is exactly how the ceiling was silently
+// discarded for the configuration hysteria2 uses by default, which runs ChromeParrot.
+//
+// Transport.dial calls this. Tests must call it too rather than reproducing the order themselves -
+// a test that re-derives the ordering cannot fail when production stops honouring it.
+// config_ceiling_wire_test.go measures the result on a real socket.
+func (c *Config) applyInitialPacketSizeCeiling() {
+	if c.InitialPacketSizeCeiling == 0 {
+		return
+	}
+	c.InitialPacketSize = c.effectiveInitialPacketSize(uint16(c.initialPacketSize()))
+}
+
 func clampToInitialPacketSizeCeiling(packetSize uint16, ceiling uint16) uint16 {
 	if ceiling == 0 || packetSize <= ceiling {
 		return packetSize

@@ -326,9 +326,7 @@ func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsCon
 	// The hard ceiling decides last, after every preference and the fingerprint override.
 	// Leaving it out entirely (the pre-merge shape) silently discarded it for the default
 	// hysteria2 configuration, which runs ChromeParrot.
-	if conf.InitialPacketSizeCeiling != 0 {
-		conf.InitialPacketSize = conf.effectiveInitialPacketSize(uint16(conf.initialPacketSize()))
-	}
+	conf.applyInitialPacketSizeCeiling()
 	return t.doDial(ctx,
 		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger),
 		tlsConf,

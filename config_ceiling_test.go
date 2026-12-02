@@ -97,7 +97,17 @@ var ceilingCases = []ceilingCase{
 	},
 }
 
-func TestInitialPacketSizeCeilingIsAppliedAfterChromeParrot(t *testing.T) {
+// TestApplyInitialPacketSizeCeilingDecisionTable pins the DECISION TABLE of
+// Config.applyInitialPacketSizeCeiling - which value wins for each combination of configured size,
+// ceiling and fingerprint override.
+//
+// Scope, stated explicitly because an earlier version of this test overclaimed it: the override step
+// below is performed by the test, not by Transport.dial. What is production here is the ceiling
+// decision itself (the function under test), so this test fails if the clamp logic regresses, but it
+// cannot fail if dial stops CALLING the function. That integration is guarded end to end on a real
+// socket by TestCeilingReachesTheWire and TestCeilingAboveTheFingerprintSizeLeavesItAlone, which
+// measure the first datagram out of DialEarly.
+func TestApplyInitialPacketSizeCeilingDecisionTable(t *testing.T) {
 	for _, testCase := range append(append([]ceilingCase{}, noCeilingCases...), ceilingCases...) {
 		t.Run(testCase.name, func(t *testing.T) {
 			config := &Config{
@@ -105,14 +115,18 @@ func TestInitialPacketSizeCeilingIsAppliedAfterChromeParrot(t *testing.T) {
 				InitialPacketSizeCeiling: testCase.ceiling,
 				ChromeParrot:             testCase.chromeParrot,
 			}
-			// The transport resolves the preference (default, then ChromeParrot) and applies
-			// the ceiling last. populateConfig keeps zero to distinguish "unset" from an
-			// explicit floor, so the ordering lives in one place at dial time.
+			// The preference the transport resolves before the ceiling: default first, then the
+			// ChromeParrot fingerprint override. Materialised here so the field can be compared
+			// after the production call.
 			resolved := uint16(config.initialPacketSize())
 			if testCase.chromeParrot {
 				resolved = chromeInitialPacketSize
 			}
-			require.Equal(t, testCase.want, config.effectiveInitialPacketSize(resolved),
+			config.InitialPacketSize = resolved
+
+			config.applyInitialPacketSizeCeiling()
+
+			require.Equal(t, testCase.want, config.InitialPacketSize,
 				"with initial_packet_size=%d, ceiling=%d, ChromeParrot=%v: %s",
 				testCase.configured, testCase.ceiling, testCase.chromeParrot, testCase.why)
 		})

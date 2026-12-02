@@ -400,6 +400,22 @@ type OwnedDatagramPayload interface {
 //
 // A payload with no headroom falls back to the copying path rather than failing, so a caller cannot
 // lose datagrams merely because a buffer came from a pool with a different layout.
+// transferOwnershipOnSuccess runs send, and releases the payload only when send succeeded.
+//
+// The rule it encodes is the whole ownership contract of the copying fallback: a nil error means the
+// transport consumed the payload, so the caller must not release it and this function does; a non-nil
+// error means ownership never left the caller, so nothing is released. Both halves are asserted by
+// TestFallbackTransfersOwnershipExactlyOnce, which is why this is a function rather than two inline
+// statements: the earlier inline shape had no test that could fail.
+func transferOwnershipOnSuccess(payload OwnedDatagramPayload, send func() error) error {
+	err := send()
+	if err != nil {
+		return err
+	}
+	payload.Release()
+	return nil
+}
+
 func (c *rawConn) sendDatagramOwned(streamID quic.StreamID, payload OwnedDatagramPayload) error {
 	prefixLen := quicvarint.Len(uint64(streamID / 4))
 	header := payload.Prepend(prefixLen)
@@ -407,11 +423,9 @@ func (c *rawConn) sendDatagramOwned(streamID quic.StreamID, payload OwnedDatagra
 		// No headroom: take the copying path. The payload layout is unchanged, but ownership still
 		// transfers on success: the caller treats a nil error as "the transport consumed it" and
 		// does not release it. sendDatagram only copies bytes, so release here in that case.
-		err := c.sendDatagram(streamID, payload.Bytes())
-		if err == nil {
-			payload.Release()
-		}
-		return err
+		return transferOwnershipOnSuccess(payload, func() error {
+			return c.sendDatagram(streamID, payload.Bytes())
+		})
 	}
 	// Write the varint into exactly the headroom that was reserved. Append never reallocates here
 	// because header has precisely Len(quarterStreamID) bytes of capacity, and the result is

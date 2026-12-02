@@ -1,6 +1,7 @@
 package http3
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/sagernet/quic-go"
@@ -192,6 +193,41 @@ func TestMaxQuarterStreamIDFitsInEightBytes(t *testing.T) {
 //
 // Losing datagrams because a buffer came from a differently-shaped pool would be a correctness bug
 // dressed as an optimisation.
+// TestFallbackTransfersOwnershipExactlyOnce covers the half of the copying fallback the test below
+// cannot reach: WHO releases the payload, and how many times.
+//
+// The contract is asymmetric on purpose. sendDatagram only copies bytes, so on success the transport
+// has consumed the payload and this side releases it exactly once - the caller would otherwise leak
+// it, because a nil error tells the caller to stop touching it. On failure ownership never left the
+// caller, so this side releases nothing and the caller still owns it.
+//
+// Before this test existed, the release lived in two inline statements with no assertion that could
+// fail: deleting them left every test in this package green while leaking every no-headroom datagram.
+func TestFallbackTransfersOwnershipExactlyOnce(t *testing.T) {
+	t.Run("success releases exactly once", func(t *testing.T) {
+		owner := newTestOwningPayload([]byte("no room"), 0)
+		err := transferOwnershipOnSuccess(owner, func() error { return nil })
+		if err != nil {
+			t.Fatalf("the copying send succeeded but the transfer reported %v", err)
+		}
+		if owner.releases != 1 {
+			t.Fatalf("a successful fallback must release the payload exactly once, got %d", owner.releases)
+		}
+	})
+
+	t.Run("failure releases nothing", func(t *testing.T) {
+		owner := newTestOwningPayload([]byte("no room"), 0)
+		sentinel := errors.New("transport refused")
+		err := transferOwnershipOnSuccess(owner, func() error { return sentinel })
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("the transport error must reach the caller unchanged, got %v", err)
+		}
+		if owner.releases != 0 {
+			t.Fatalf("a failed send must leave ownership with the caller, but the payload was released %d times", owner.releases)
+		}
+	})
+}
+
 func TestSendDatagramOwnedFallsBackWithoutHeadroom(t *testing.T) {
 	// The copying path itself needs a real quic.Conn, so this test exercises the DECISION it depends
 	// on: a payload with no headroom refuses the prepend, which is what routes the send to the

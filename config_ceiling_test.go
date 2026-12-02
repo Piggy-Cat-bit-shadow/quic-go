@@ -105,8 +105,14 @@ func TestInitialPacketSizeCeilingIsAppliedAfterChromeParrot(t *testing.T) {
 				InitialPacketSizeCeiling: testCase.ceiling,
 				ChromeParrot:             testCase.chromeParrot,
 			}
-			populated := populateConfig(config)
-			require.Equal(t, testCase.want, populated.InitialPacketSize,
+			// The transport resolves the preference (default, then ChromeParrot) and applies
+			// the ceiling last. populateConfig keeps zero to distinguish "unset" from an
+			// explicit floor, so the ordering lives in one place at dial time.
+			resolved := uint16(config.initialPacketSize())
+			if testCase.chromeParrot {
+				resolved = chromeInitialPacketSize
+			}
+			require.Equal(t, testCase.want, config.effectiveInitialPacketSize(resolved),
 				"with initial_packet_size=%d, ceiling=%d, ChromeParrot=%v: %s",
 				testCase.configured, testCase.ceiling, testCase.chromeParrot, testCase.why)
 		})
@@ -138,11 +144,15 @@ func TestInitialPacketSizeCeilingSurvivesTheReturnedConfig(t *testing.T) {
 func TestNoCeilingIsTheZeroValue(t *testing.T) {
 	require.Equal(t, uint16(0), (&Config{}).InitialPacketSizeCeiling)
 	for _, testCase := range noCeilingCases {
-		populated := populateConfig(&Config{
+		config := &Config{
 			InitialPacketSize: testCase.configured,
 			ChromeParrot:      testCase.chromeParrot,
-		})
-		require.Equal(t, testCase.want, populated.InitialPacketSize, testCase.why)
+		}
+		resolved := uint16(config.initialPacketSize())
+		if testCase.chromeParrot {
+			resolved = chromeInitialPacketSize
+		}
+		require.Equal(t, testCase.want, config.effectiveInitialPacketSize(resolved), testCase.why)
 	}
 }
 

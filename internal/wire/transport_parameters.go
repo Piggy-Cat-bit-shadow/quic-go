@@ -86,7 +86,7 @@ type TransportParameters struct {
 
 	OriginalDestinationConnectionID protocol.ConnectionID
 	InitialSourceConnectionID       protocol.ConnectionID
-	RetrySourceConnectionID         *protocol.ConnectionID // use a pointer here to distinguish zero-length connection IDs from missing transport parameters
+	RetrySourceConnectionID         protocol.ConnectionID // invalid if not sent
 
 	StatelessResetToken     *protocol.StatelessResetToken
 	ActiveConnectionIDLimit uint64
@@ -98,6 +98,8 @@ type TransportParameters struct {
 	// ChromeFingerprint makes Marshal encode the parameters the way Google
 	// Chrome does. Client side only; see marshalChrome.
 	ChromeFingerprint bool
+	// ChromeVersion is the QUIC version advertised in version_information.
+	ChromeVersion protocol.Version
 }
 
 // Unmarshal the transport parameters
@@ -210,9 +212,8 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 			if paramLen > protocol.MaxConnIDLen {
 				return protocol.ErrInvalidConnectionIDLen
 			}
-			connID := protocol.ParseConnectionID(b[:paramLen])
+			p.RetrySourceConnectionID = protocol.ParseConnectionID(b[:paramLen])
 			b = b[paramLen:]
-			p.RetrySourceConnectionID = &connID
 		case resetStreamAtParameterID, legacyResetStreamAtParameterID:
 			if paramLen != 0 {
 				return fmt.Errorf("wrong length for reset_stream_at: %d (expected empty)", paramLen)
@@ -453,7 +454,7 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	b = quicvarint.Append(b, uint64(p.InitialSourceConnectionID.Len()))
 	b = append(b, p.InitialSourceConnectionID.Bytes()...)
 	// retry_source_connection_id
-	if pers == protocol.PerspectiveServer && p.RetrySourceConnectionID != nil {
+	if pers == protocol.PerspectiveServer && p.RetrySourceConnectionID.Valid() {
 		b = quicvarint.Append(b, uint64(retrySourceConnectionIDParameterID))
 		b = quicvarint.Append(b, uint64(p.RetrySourceConnectionID.Len()))
 		b = append(b, p.RetrySourceConnectionID.Bytes()...)
@@ -465,6 +466,8 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	// QUIC Stream Resets with Partial Delivery
 	if p.EnableResetStreamAt {
 		b = quicvarint.Append(b, uint64(resetStreamAtParameterID))
+		b = quicvarint.Append(b, 0)
+		b = quicvarint.Append(b, uint64(legacyResetStreamAtParameterID))
 		b = quicvarint.Append(b, 0)
 	}
 	if p.MinAckDelay != nil {
@@ -496,6 +499,11 @@ func (p *TransportParameters) marshalVarintParam(b []byte, id transportParameter
 // if the transport parameters changed.
 // Since the session ticket is encrypted, the serialization format is defined by the server.
 // For convenience, we use the same format that we also use for sending the transport parameters.
+// The following transport parameters have no effect before the handshake completes,
+// so they are not saved:
+//   - max_idle_timeout
+//   - max_udp_payload_size
+//   - disable_active_migration
 func (p *TransportParameters) MarshalForSessionTicket(b []byte) []byte {
 	b = quicvarint.Append(b, transportParameterMarshalingVersion)
 
@@ -576,7 +584,7 @@ func (p *TransportParameters) ValidForUpdate(saved *TransportParameters) bool {
 func (p *TransportParameters) String() string {
 	logString := "&wire.TransportParameters{OriginalDestinationConnectionID: %s, InitialSourceConnectionID: %s, "
 	logParams := []any{p.OriginalDestinationConnectionID, p.InitialSourceConnectionID}
-	if p.RetrySourceConnectionID != nil {
+	if p.RetrySourceConnectionID.Valid() {
 		logString += "RetrySourceConnectionID: %s, "
 		logParams = append(logParams, p.RetrySourceConnectionID)
 	}

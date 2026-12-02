@@ -66,7 +66,7 @@ func (p *TransportParameters) marshalChrome() []byte {
 	b = quicvarint.Append(b, uint64(p.InitialSourceConnectionID.Len()))
 	add(append(b, p.InitialSourceConnectionID.Bytes()...))
 
-	add(marshalChromeVersionInformation())
+	add(marshalChromeVersionInformation(p.ChromeVersion))
 
 	if p.MaxDatagramFrameSize != protocol.InvalidByteCount {
 		add(p.marshalVarintParam(nil, maxDatagramFrameSizeParameterID, uint64(p.MaxDatagramFrameSize)))
@@ -88,16 +88,16 @@ func (p *TransportParameters) marshalChrome() []byte {
 }
 
 // marshalChromeVersionInformation encodes the version_information transport
-// parameter (RFC 9368): chosen version 1, then an available-version list holding
-// version 1 with one GREASE version inserted at a uniformly random index. A
+// parameter (RFC 9368): the chosen version, then an available-version list holding
+// the chosen version with one GREASE version inserted at a uniformly random index. A
 // fixed order is both a statistical tell and, in one direction, a
 // per-connection one.
-func marshalChromeVersionInformation() []byte {
+func marshalChromeVersionInformation(version protocol.Version) []byte {
 	b := quicvarint.Append(nil, uint64(versionInformationParameterID))
 	b = quicvarint.Append(b, 12) // 3 versions, 4 bytes each
-	b = binary.BigEndian.AppendUint32(b, uint32(protocol.Version1))
+	b = binary.BigEndian.AppendUint32(b, uint32(version))
 
-	available := [2]uint32{uint32(protocol.Version1), greaseQUICVersion()}
+	available := [2]uint32{uint32(version), greaseQUICVersion()}
 	if randUint64n(2) == 1 {
 		available[0], available[1] = available[1], available[0]
 	}

@@ -57,7 +57,11 @@ func utlsConfigFromStd(c *tls.Config) (*utls.Config, error) {
 		// Takes a crypto/tls ConnectionState, which uTLS will never produce.
 		return nil, errors.New("quic: tls.Config.VerifyConnection is not supported with ChromeParrot")
 	}
-	if c.GetConfigForClient != nil || len(c.Certificates) > 0 || c.GetCertificate != nil {
+	if c.EncryptedClientHelloRejectionVerify != nil {
+		// Takes a crypto/tls ConnectionState, which uTLS will never produce.
+		return nil, errors.New("quic: tls.Config.EncryptedClientHelloRejectionVerify is not supported with ChromeParrot")
+	}
+	if c.GetConfigForClient != nil || c.GetCertificate != nil {
 		return nil, errors.New("quic: server-side tls.Config fields are not supported with ChromeParrot")
 	}
 
@@ -76,6 +80,9 @@ func utlsConfigFromStd(c *tls.Config) (*utls.Config, error) {
 		// Resumption is off; see newUTLSQUICClient.
 		SessionTicketsDisabled: true,
 	}
+	for i := range c.Certificates {
+		uc.Certificates = append(uc.Certificates, utlsCertificateFromStd(&c.Certificates[i]))
+	}
 
 	if c.GetClientCertificate != nil {
 		get := c.GetClientCertificate
@@ -91,13 +98,8 @@ func utlsConfigFromStd(c *tls.Config) (*utls.Config, error) {
 			if cert == nil {
 				return &utls.Certificate{}, nil
 			}
-			return &utls.Certificate{
-				Certificate:                 cert.Certificate,
-				PrivateKey:                  cert.PrivateKey,
-				OCSPStaple:                  cert.OCSPStaple,
-				SignedCertificateTimestamps: cert.SignedCertificateTimestamps,
-				Leaf:                        cert.Leaf,
-			}, nil
+			uCert := utlsCertificateFromStd(cert)
+			return &uCert, nil
 		}
 	}
 
@@ -107,6 +109,20 @@ func utlsConfigFromStd(c *tls.Config) (*utls.Config, error) {
 		uc.EncryptedClientHelloConfigList = c.EncryptedClientHelloConfigList
 	}
 	return uc, nil
+}
+
+func utlsCertificateFromStd(cert *tls.Certificate) utls.Certificate {
+	uCert := utls.Certificate{
+		Certificate:                 cert.Certificate,
+		PrivateKey:                  cert.PrivateKey,
+		OCSPStaple:                  cert.OCSPStaple,
+		SignedCertificateTimestamps: cert.SignedCertificateTimestamps,
+		Leaf:                        cert.Leaf,
+	}
+	for _, scheme := range cert.SupportedSignatureAlgorithms {
+		uCert.SupportedSignatureAlgorithms = append(uCert.SupportedSignatureAlgorithms, utls.SignatureScheme(scheme))
+	}
+	return uCert
 }
 
 func signatureSchemesToStd(in []utls.SignatureScheme) []tls.SignatureScheme {
@@ -231,6 +247,7 @@ func (c *utlsQUICConn) ConnectionState() tls.ConnectionState {
 		VerifiedChains:              s.VerifiedChains,
 		SignedCertificateTimestamps: s.SignedCertificateTimestamps,
 		OCSPResponse:                s.OCSPResponse,
+		ECHAccepted:                 s.ECHAccepted,
 	}
 }
 

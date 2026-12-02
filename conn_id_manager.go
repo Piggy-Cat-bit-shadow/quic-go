@@ -18,6 +18,9 @@ type newConnID struct {
 }
 
 type connIDManager struct {
+	queue []newConnID
+
+	highestUsedSequenceNumber uint64 // the highest sequence number taken from the queue
 	// mutex guards every field below.
 	//
 	// The manager is touched from two goroutines: the connection's run loop (handshake, rotation,
@@ -26,16 +29,12 @@ type connIDManager struct {
 	// closed manager; the access itself was still unsynchronised, and -race caught Close racing
 	// RetireConnIDForPath on closed/pathProbing when a candidate was abandoned as the connection
 	// ended. One mutex, held by every entry point, makes the closed check and the map access one step.
-	mutex sync.Mutex
-
-	queue []newConnID
-
-	highestProbingID uint64
-	pathProbing      map[pathID]newConnID // initialized lazily
+	mutex       sync.Mutex
+	pathProbing map[pathID]newConnID // initialized lazily
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	highestRetired            uint64
+	highestRetired            uint64 // the highest Retire Prior To value received
 	activeConnectionID        protocol.ConnectionID
 	activeStatelessResetToken *protocol.StatelessResetToken
 
@@ -71,13 +70,14 @@ func newConnIDManager(
 func (h *connIDManager) AddFromPreferredAddress(connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) error {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	return h.addConnectionIDLocked(1, connID, resetToken)
+	return h.addConnectionID(1, connID, resetToken)
 }
 
 func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	if err := h.addLocked(f); err != nil {
+
+	if err := h.add(f); err != nil {
 		return err
 	}
 	if len(h.queue) >= protocol.MaxActiveConnectionIDs {
@@ -86,22 +86,15 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	return nil
 }
 
-func (h *connIDManager) addLocked(f *wire.NewConnectionIDFrame) error {
+func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 	if h.activeConnectionID.Len() == 0 {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
 			ErrorMessage: "received NEW_CONNECTION_ID frame but zero-length connection IDs are in use",
 		}
 	}
-	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
-	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
-	if f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: f.SequenceNumber,
-		})
-		return nil
-	}
-
+	// Retire Prior To is processed for reordered and retransmitted frames as well,
+	// since the peer might have increased it after sending the original frame.
 	if f.RetirePriorTo != 0 && h.pathProbing != nil {
 		for id, entry := range h.pathProbing {
 			if entry.SequenceNumber < f.RetirePriorTo {
@@ -128,23 +121,43 @@ func (h *connIDManager) addLocked(f *wire.NewConnectionIDFrame) error {
 		h.highestRetired = f.RetirePriorTo
 	}
 
-	if f.SequenceNumber == h.activeSequenceNumber {
-		return nil
-	}
-
-	if err := h.addConnectionIDLocked(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken); err != nil {
-		return err
+	// ignore retransmissions of connection IDs that are in use, either as the active connection ID or for a path
+	if !h.isInUse(f.SequenceNumber) {
+		// Connection IDs are taken from the queue in order.
+		// Any other connection ID up to the highest one taken was either retired already,
+		// or skipped because the NEW_CONNECTION_ID frame was reordered.
+		// Send the RETIRE_CONNECTION_ID frame immediately.
+		if f.SequenceNumber <= h.highestUsedSequenceNumber || f.SequenceNumber < h.highestRetired {
+			h.queueControlFrame(&wire.RetireConnectionIDFrame{
+				SequenceNumber: f.SequenceNumber,
+			})
+		} else if err := h.addConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken); err != nil {
+			return err
+		}
 	}
 
 	// Retire the active connection ID, if necessary.
-	if h.activeSequenceNumber < f.RetirePriorTo {
-		// The queue is guaranteed to have at least one element at this point.
-		h.updateConnectionIDLocked()
+	// If this frame's connection ID is in use or was retired, the peer might not have provided a new connection ID yet.
+	// The active connection ID is then retired once it does.
+	if h.activeSequenceNumber < h.highestRetired && len(h.queue) > 0 {
+		h.updateConnectionID()
 	}
 	return nil
 }
 
-func (h *connIDManager) addConnectionIDLocked(seq uint64, connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) error {
+func (h *connIDManager) isInUse(seq uint64) bool {
+	if seq == h.activeSequenceNumber {
+		return true
+	}
+	for _, entry := range h.pathProbing {
+		if entry.SequenceNumber == seq {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *connIDManager) addConnectionID(seq uint64, connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) error {
 	// fast path: add to the end of the queue
 	if len(h.queue) == 0 || h.queue[len(h.queue)-1].SequenceNumber < seq {
 		h.queue = append(h.queue, newConnID{
@@ -180,38 +193,43 @@ func (h *connIDManager) addConnectionIDLocked(seq uint64, connID protocol.Connec
 	return nil // unreachable
 }
 
-func (h *connIDManager) updateConnectionIDLocked() {
-	h.assertNotClosedLocked()
+func (h *connIDManager) updateConnectionID() {
+	h.assertNotClosed()
+	front := h.queue[0]
+	h.queue = h.queue[1:]
+	h.highestUsedSequenceNumber = front.SequenceNumber
+	h.replaceActiveConnectionID(front)
+	h.addStatelessResetToken(front.StatelessResetToken)
+}
+
+// replaceActiveConnectionID retires the active connection ID, and makes c the active connection ID.
+// It doesn't add the stateless reset token of c.
+func (h *connIDManager) replaceActiveConnectionID(c newConnID) {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: h.activeSequenceNumber,
 	})
-	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
 	if h.activeStatelessResetToken != nil {
 		h.removeStatelessResetToken(*h.activeStatelessResetToken)
 	}
-
-	front := h.queue[0]
-	h.queue = h.queue[1:]
-	h.activeSequenceNumber = front.SequenceNumber
-	h.activeConnectionID = front.ConnectionID
-	h.activeStatelessResetToken = &front.StatelessResetToken
+	h.activeSequenceNumber = c.SequenceNumber
+	h.activeConnectionID = c.ConnectionID
+	h.activeStatelessResetToken = &c.StatelessResetToken
 	h.packetsSinceLastChange = 0
-	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + uint32(h.rand.Int31n(protocol.PacketsPerConnectionID))
-	h.addStatelessResetToken(*h.activeStatelessResetToken)
+	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + h.rand.Uint32N(protocol.PacketsPerConnectionID)
 }
 
 func (h *connIDManager) Close() {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
+
 	h.closed = true
 	if h.activeStatelessResetToken != nil {
 		h.removeStatelessResetToken(*h.activeStatelessResetToken)
 	}
-	if h.pathProbing != nil {
-		for _, entry := range h.pathProbing {
-			h.removeStatelessResetToken(entry.StatelessResetToken)
-		}
+	for _, entry := range h.pathProbing {
+		h.removeStatelessResetToken(entry.StatelessResetToken)
 	}
+	clear(h.pathProbing)
 }
 
 // is called when the server performs a Retry
@@ -229,7 +247,7 @@ func (h *connIDManager) ChangeInitialConnID(newConnID protocol.ConnectionID) {
 func (h *connIDManager) SetStatelessResetToken(token protocol.StatelessResetToken) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	h.assertNotClosedLocked()
+	h.assertNotClosed()
 	if h.activeSequenceNumber != 0 {
 		panic("expected first connection ID to have sequence number 0")
 	}
@@ -243,7 +261,7 @@ func (h *connIDManager) SentPacket() {
 	h.packetsSinceLastChange++
 }
 
-func (h *connIDManager) shouldUpdateConnIDLocked() bool {
+func (h *connIDManager) shouldUpdateConnID() bool {
 	if !h.handshakeComplete {
 		return false
 	}
@@ -261,9 +279,9 @@ func (h *connIDManager) shouldUpdateConnIDLocked() bool {
 func (h *connIDManager) Get() protocol.ConnectionID {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	h.assertNotClosedLocked()
-	if h.shouldUpdateConnIDLocked() {
-		h.updateConnectionIDLocked()
+	h.assertNotClosed()
+	if h.shouldUpdateConnID() {
+		h.updateConnectionID()
 	}
 	return h.activeConnectionID
 }
@@ -291,7 +309,7 @@ func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool
 	}
 	// if we're using zero-length connection IDs, we don't need to change the connection ID
 	if h.activeConnectionID.Len() == 0 {
-		return protocol.ConnectionID{}, true
+		return h.activeConnectionID, true
 	}
 
 	if h.pathProbing == nil {
@@ -307,7 +325,7 @@ func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool
 	front := h.queue[0]
 	h.queue = h.queue[1:]
 	h.pathProbing[id] = front
-	h.highestProbingID = front.SequenceNumber
+	h.highestUsedSequenceNumber = front.SequenceNumber
 	h.addStatelessResetToken(front.StatelessResetToken)
 	return front.ConnectionID, true
 }
@@ -318,10 +336,6 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	// Same rule as GetConnIDForPath: retiring a path's connection ID after the connection ended is
 	// a no-op (the manager already released every token in Close), never a panic.
 	if h.closed {
-		return
-	}
-	// if we're using zero-length connection IDs, we don't need to change the connection ID
-	if h.activeConnectionID.Len() == 0 {
 		return
 	}
 
@@ -336,9 +350,32 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	delete(h.pathProbing, pathID)
 }
 
+// SwitchToPath is called when the connection switches to a path.
+// The connection ID allocated to the path becomes the active connection ID,
+// and the previously active connection ID is retired.
+func (h *connIDManager) SwitchToPath(id pathID) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	h.assertNotClosed()
+	next, ok := h.pathProbing[id]
+	if !ok {
+		// The path doesn't have a connection ID if the connection switched away from it before,
+		// or if the peer retired it (using Retire Prior To).
+		// If there's no unused connection ID, there's no choice but to keep using the active one.
+		if len(h.queue) > 0 {
+			h.updateConnectionID()
+		}
+		return
+	}
+	delete(h.pathProbing, id)
+	h.replaceActiveConnectionID(next)
+}
+
 func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessResetToken) bool {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
+
 	if h.activeStatelessResetToken != nil {
 		if *h.activeStatelessResetToken == token {
 			return true
@@ -358,7 +395,7 @@ func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessRese
 // If the connection ID is rotated, a new entry would be inserted into the packet handler map,
 // leading to a memory leak of the connection struct.
 // See https://github.com/quic-go/quic-go/pull/4852 for more details.
-func (h *connIDManager) assertNotClosedLocked() {
+func (h *connIDManager) assertNotClosed() {
 	if h.closed {
 		panic("connection ID manager is closed")
 	}

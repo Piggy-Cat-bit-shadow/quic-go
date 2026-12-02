@@ -191,10 +191,13 @@ func TestCeilingBelowTheMinimumWouldBeUnusable(t *testing.T) {
 		InitialPacketSize:        1232,
 		InitialPacketSizeCeiling: 1100,
 	})
-	require.Equal(t, uint16(1100), config.InitialPacketSize,
-		"populateConfig applies the ceiling as written and does not invent capacity; raising it to "+
+	// populateConfig resolves defaults and leaves the field unset when it is; the ceiling is
+	// applied at dial time, after ChromeParrot, through effectiveInitialPacketSize.
+	resolved := config.effectiveInitialPacketSize(uint16(config.initialPacketSize()))
+	require.Equal(t, uint16(1100), resolved,
+		"the ceiling is applied as written and does not invent capacity; raising it to "+
 			"the 1200 minimum here would send a packet the caller proved the path cannot carry")
-	require.Less(t, config.InitialPacketSize, uint16(protocol.MinInitialPacketSize),
+	require.Less(t, resolved, uint16(protocol.MinInitialPacketSize),
 		"this fixture must actually be below the minimum, or the boundary it documents is not the one under test")
 }
 

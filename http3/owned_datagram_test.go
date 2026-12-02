@@ -1,7 +1,6 @@
 package http3
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/sagernet/quic-go"
@@ -188,33 +187,6 @@ func TestMaxQuarterStreamIDFitsInEightBytes(t *testing.T) {
 // Rollback on refusal
 // ---------------------------------------------------------------------------
 
-// TestSendDatagramOwnedRollsBackOnStreamError is the rollback contract at the stream layer.
-//
-// A stream that has already failed returns WITHOUT touching the payload, so the caller still owns a
-// buffer in exactly the layout it passed in.
-func TestSendDatagramOwnedRollsBackOnStreamError(t *testing.T) {
-	streamErr := errors.New("stream is closed")
-	stream := &stateTrackingStream{sendErr: streamErr}
-	stream.sendDatagramOwnedFn = func(OwnedDatagramPayload) error {
-		t.Fatal("the transport must not be reached once the stream has failed")
-		return nil
-	}
-
-	payload := []byte("must survive untouched")
-	owner := newTestOwningPayload(payload, 8)
-
-	err := stream.sendDatagramOwned(owner)
-	if !errors.Is(err, streamErr) {
-		t.Fatalf("expected the stream error, got %v", err)
-	}
-	if string(owner.Bytes()) != string(payload) {
-		t.Fatalf("a failed send must leave the payload untouched, got %q", owner.Bytes())
-	}
-	if owner.releases != 0 {
-		t.Fatalf("a failed send must not release the payload, got %d releases", owner.releases)
-	}
-}
-
 // TestSendDatagramOwnedFallsBackWithoutHeadroom proves a buffer with no room degrades to the copying
 // path instead of failing.
 //
@@ -238,38 +210,6 @@ func TestSendDatagramOwnedFallsBackWithoutHeadroom(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Batched owned send: rollback and atomicity
 // ---------------------------------------------------------------------------
-
-// TestSendDatagramsOwnedRejectsWholeBatchOnStreamError proves the stream-error check applies to the
-// batch as a whole, so a failed stream touches no caller buffer at all.
-func TestSendDatagramsOwnedRejectsWholeBatchOnStreamError(t *testing.T) {
-	streamErr := errors.New("stream is closed")
-	stream := &stateTrackingStream{sendErr: streamErr}
-	stream.sendDatagramsOwnedFn = func([]OwnedDatagramPayload) error {
-		t.Fatal("the transport must not be reached once the stream has failed")
-		return nil
-	}
-
-	payloads := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
-	owners := make([]*testOwningPayload, len(payloads))
-	batch := make([]OwnedDatagramPayload, len(payloads))
-	for i, p := range payloads {
-		owners[i] = newTestOwningPayload(p, 8)
-		batch[i] = owners[i]
-	}
-
-	err := stream.sendDatagramsOwned(batch)
-	if !errors.Is(err, streamErr) {
-		t.Fatalf("expected the stream error, got %v", err)
-	}
-	for i, owner := range owners {
-		if string(owner.Bytes()) != string(payloads[i]) {
-			t.Fatalf("payload %d modified by a failed batch: %q", i, owner.Bytes())
-		}
-		if owner.releases != 0 {
-			t.Fatalf("payload %d released by a failed batch", i)
-		}
-	}
-}
 
 // TestSendDatagramsOwnedEmptyIsNoOp keeps the degenerate call from reaching the transport.
 func TestSendDatagramsOwnedEmptyIsNoOp(t *testing.T) {

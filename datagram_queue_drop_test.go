@@ -10,7 +10,7 @@ import (
 // A full receive queue must count the frames it drops, so a lossy tunnel can be told apart from
 // an idle one without per-packet logging.
 func TestDatagramQueueCountsReceiveDrops(t *testing.T) {
-	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 	for i := 0; i < maxDatagramRcvQueueLen; i++ {
 		queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte{byte(i)}})
 	}

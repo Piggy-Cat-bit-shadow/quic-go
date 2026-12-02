@@ -25,6 +25,8 @@ type baseCryptoStream struct {
 
 	writeOffset protocol.ByteCount
 	writeBuf    []byte
+	frontLen    protocol.ByteCount
+	sentLen     protocol.ByteCount
 }
 
 func newCryptoStream() *cryptoStream {
@@ -33,10 +35,10 @@ func newCryptoStream() *cryptoStream {
 
 func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
 	highestOffset := f.Offset + protocol.ByteCount(len(f.Data))
-	if maxOffset := highestOffset; maxOffset > protocol.MaxCryptoStreamOffset {
+	if maxOffset := s.queue.ReadPos() + protocol.MaxCryptoStreamBufferSize; highestOffset > maxOffset {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.CryptoBufferExceeded,
-			ErrorMessage: fmt.Sprintf("received invalid offset %d on crypto stream, maximum allowed %d", maxOffset, protocol.MaxCryptoStreamOffset),
+			ErrorMessage: fmt.Sprintf("received offset %d on crypto stream, maximum allowed %d", highestOffset, maxOffset),
 		}
 	}
 	if s.finished {
@@ -79,13 +81,13 @@ func (s *baseCryptoStream) Write(p []byte) (int, error) {
 }
 
 func (s *baseCryptoStream) HasData() bool {
-	return len(s.writeBuf) > 0
+	return s.PendingLen() > 0
 }
 
 // PendingLen returns the number of bytes still queued for sending, which the
 // packet packer uses to size the crypto budget of each Initial.
 func (s *baseCryptoStream) PendingLen() protocol.ByteCount {
-	return protocol.ByteCount(len(s.writeBuf))
+	return protocol.ByteCount(len(s.writeBuf)) - s.sentLen
 }
 
 // WriteOffset returns the crypto stream offset the next CRYPTO frame will carry.
@@ -97,22 +99,34 @@ func (s *baseCryptoStream) WriteOffset() protocol.ByteCount {
 
 func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
 	f := &wire.CryptoFrame{Offset: s.writeOffset}
-	n := min(f.MaxDataLen(maxLen), protocol.ByteCount(len(s.writeBuf)))
+	available := protocol.ByteCount(len(s.writeBuf))
+	if s.sentLen > 0 {
+		available = s.frontLen
+	}
+	n := min(f.MaxDataLen(maxLen), available)
 	if n <= 0 {
 		return nil
 	}
 	f.Data = s.writeBuf[:n]
 	s.writeBuf = s.writeBuf[n:]
 	s.writeOffset += n
+	if s.sentLen > 0 {
+		s.frontLen -= n
+		if s.frontLen == 0 {
+			s.writeBuf = s.writeBuf[s.sentLen:]
+			s.writeOffset += s.sentLen
+			s.sentLen = 0
+		}
+	}
 	return f
 }
 
 // PopCryptoFrameTail takes dataLen bytes from the end of what is queued rather
 // than the start, so a packet can carry the last part of the ClientHello while
-// the middle is still pending. The write offset is unchanged, so later calls to
-// PopCryptoFrame continue from the front.
+// the middle is still pending. Later calls to PopCryptoFrame continue from the
+// front, and skip over the tail once they reach it.
 func (s *baseCryptoStream) PopCryptoFrameTail(dataLen protocol.ByteCount) *wire.CryptoFrame {
-	if dataLen <= 0 || dataLen > protocol.ByteCount(len(s.writeBuf)) {
+	if s.sentLen > 0 || dataLen <= 0 || dataLen >= protocol.ByteCount(len(s.writeBuf)) {
 		return nil
 	}
 	n := protocol.ByteCount(len(s.writeBuf)) - dataLen
@@ -120,7 +134,8 @@ func (s *baseCryptoStream) PopCryptoFrameTail(dataLen protocol.ByteCount) *wire.
 		Offset: s.writeOffset + n,
 		Data:   s.writeBuf[n:],
 	}
-	s.writeBuf = s.writeBuf[:n]
+	s.frontLen = n
+	s.sentLen = dataLen
 	return f
 }
 

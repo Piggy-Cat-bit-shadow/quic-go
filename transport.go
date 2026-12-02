@@ -10,16 +10,19 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/quic-go/internal/protocol"
+	"github.com/sagernet/quic-go/internal/udp"
 	"github.com/sagernet/quic-go/internal/utils"
 	"github.com/sagernet/quic-go/internal/wire"
 	"github.com/sagernet/quic-go/qlog"
 	"github.com/sagernet/quic-go/qlogwriter"
 )
 
-// ErrTransportClosed is returned by the [Transport]'s Listen or Dial method after it was closed.
+// ErrTransportClosed is returned by [Transport.Listen], [Transport.ListenEarly], [Transport.Dial],
+// or [Transport.DialEarly] after [Transport.Close] is called.
 var ErrTransportClosed = &errTransportClosed{}
 
 type errTransportClosed struct {
@@ -45,21 +48,46 @@ var errListenerAlreadySet = errors.New("listener already set")
 type closePacket struct {
 	payload []byte
 	addr    net.Addr
-	info    packetInfo
+	info    udp.PacketInfo
+}
+
+// OOBCapablePacketConn is a connection that allows the reading of ECN bits from the IP header.
+//
+// Deprecated: all optimizations are now driven by the file descriptor alone; a conn only needs
+// to implement syscall.Conn to enable them.
+type OOBCapablePacketConn = udp.OOBCapablePacketConn
+
+// IOActivityConn is implemented by conns passed to the Transport that observe their own I/O.
+// On the optimized path, reads and writes go through the file descriptor and bypass the conn's
+// own methods; these callbacks are invoked instead: onRead with the size of every received packet,
+// onWrite with the number of bytes sent by every write.
+type IOActivityConn = udp.IOActivityConn
+
+type PacketInfo = udp.PacketInfo
+
+// WrapConnected adapts a connected packet-oriented [net.Conn] for [Transport.Conn].
+func WrapConnected(c net.Conn) net.PacketConn {
+	return udp.WrapConnected(c)
+}
+
+// SetDesiredBufferSizes is expected to be called by the owner of a socket that a conn passed to
+// the Transport hides by not implementing syscall.Conn.
+func SetDesiredBufferSizes(c syscall.RawConn) {
+	udp.SetDesiredBufferSizes(c)
 }
 
 // The Transport is the central point to manage incoming and outgoing QUIC connections.
 // QUIC demultiplexes connections based on their QUIC Connection IDs, not based on the 4-tuple.
 // This means that a single UDP socket can be used for listening for incoming connections, as well as
 // for dialing an arbitrary number of outgoing connections.
-// A Transport handles a single net.PacketConn, and offers a range of configuration options
+// A Transport handles a single [net.PacketConn], and offers a range of configuration options
 // compared to the simple helper functions like [Listen] and [Dial] that this package provides.
 type Transport struct {
-	// A single net.PacketConn can only be handled by one Transport.
+	// A single [net.PacketConn] can only be handled by one Transport.
 	// Bad things will happen if passed to multiple Transports.
 	//
-	// A number of optimizations will be enabled if the connections implements the OOBCapablePacketConn interface,
-	// as a *net.UDPConn does.
+	// A number of optimizations will be enabled if the connection implements [OOBCapablePacketConn],
+	// as a [net.UDPConn] does.
 	// 1. It enables the Don't Fragment (DF) bit on the IP header.
 	//    This is required to run DPLPMTUD (Path MTU Discovery, RFC 8899).
 	// 2. It enables reading of the ECN bits from the IP header.
@@ -67,7 +95,9 @@ type Transport struct {
 	// 3. It uses batched syscalls (recvmmsg) to more efficiently receive packets from the socket.
 	// 4. It uses Generic Segmentation Offload (GSO) to efficiently send batches of packets (on Linux).
 	//
-	// After passing the connection to the Transport, it's invalid to call ReadFrom or WriteTo on the connection.
+	// After passing the connection to the Transport, it's invalid to call [net.PacketConn.ReadFrom],
+	// [net.PacketConn.WriteTo], [OOBCapablePacketConn.ReadMsgUDP], or
+	// [OOBCapablePacketConn.WriteMsgUDP] on the connection.
 	Conn net.PacketConn
 
 	// The length of the connection ID in bytes.
@@ -124,24 +154,24 @@ type Transport struct {
 	// The context is closed when the connection is closed, or when the handshake fails for any reason.
 	// The context returned from the callback is used to derive every other context used during the
 	// lifetime of the connection:
-	// * the context passed to crypto/tls (and used on the tls.ClientHelloInfo)
-	// * the context used in Config.QlogTrace
-	// * the context returned from Conn.Context
-	// * the context returned from SendStream.Context
+	// * the context passed to crypto/tls (and used on the [tls.ClientHelloInfo])
+	// * the context used by [Config.Tracer]
+	// * the context returned from [Conn.Context]
+	// * the context returned from [SendStream.Context]
 	// It is not used for dialed connections.
 	ConnContext func(context.Context, *ClientInfo) (context.Context, error)
 
 	// A Tracer traces events that don't belong to a single QUIC connection.
-	// Recorder.Close is called when the transport is closed.
+	// The [qlogwriter.Recorder] is closed when the transport is closed.
 	Tracer qlogwriter.Recorder
 
-	// PacketCodec transforms every packet sent and every datagram received on Conn.
+	// PacketCodec transforms every QUIC packet sent and every datagram received on Conn.
 	// Setting it disables GSO.
 	PacketCodec PacketCodec
 
 	// PacketInterceptor is called with every datagram received on Conn, before PacketCodec.
 	// Returning true consumes the datagram. b is only valid during the call.
-	PacketInterceptor func(b []byte, addr net.Addr) bool
+	PacketInterceptor func(b []byte, addr net.Addr, info PacketInfo) bool
 
 	mutex       sync.Mutex
 	handlers    map[protocol.ConnectionID]packetHandler
@@ -159,7 +189,8 @@ type Transport struct {
 
 	server *baseServer
 
-	conn rawConn
+	rawConn udp.Conn
+	conn    udp.Conn
 
 	closeQueue          chan closePacket
 	statelessResetQueue chan receivedPacket
@@ -167,7 +198,12 @@ type Transport struct {
 	listening   chan struct{} // is closed when listen returns
 	closeErr    error
 	createdConn bool
-	isSingleUse bool // was created for a single server or client, i.e. by calling quic.Listen or quic.Dial
+	// Created by one of the package-level Listen or Dial functions,
+	// to serve a single listener or connection.
+	isSingleUse bool
+	// Set when the server of a single-use transport is closed.
+	// The transport is closed once its last connection is gone.
+	serverClosed bool
 
 	readingNonQUICPackets atomic.Bool
 	nonQUICPackets        chan receivedPacket
@@ -266,13 +302,35 @@ func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsCon
 	var initialPacketNumber protocol.PacketNumber
 	if conf.ChromeParrot {
 		initialPacketNumber = 1
+		// Chrome always advertises DATAGRAM support, so enable it and never omit
+		// the transport parameter; leaving it out would be one parameter short of
+		// Chrome's set.
+		conf.EnableDatagrams = true
+		conf.OmitMaxDatagramFrameSize = false
+		conf.EnableStreamResetPartialDelivery = false
+		// Chrome pins these, so anything the caller asked for is overridden.
+		conf.MaxIdleTimeout = chromeMaxIdleTimeout
+		conf.InitialStreamReceiveWindow = chromeInitialMaxStreamData
+		conf.InitialConnectionReceiveWindow = chromeInitialMaxData
+		conf.MaxIncomingStreams = chromeMaxIncomingStreams
+		conf.MaxIncomingUniStreams = chromeMaxIncomingUniStreams
+		conf.InitialPacketSize = chromeInitialPacketSize
+		// The auto-tuning ceilings must not sit below the starting windows.
+		conf.MaxStreamReceiveWindow = max(conf.MaxStreamReceiveWindow, conf.InitialStreamReceiveWindow)
+		conf.MaxConnectionReceiveWindow = max(conf.MaxConnectionReceiveWindow, conf.InitialConnectionReceiveWindow)
 		remoteAddr, hasAddrPort := addr.(interface{ AddrPort() netip.AddrPort })
 		if hasAddrPort && remoteAddr.AddrPort().Addr().Unmap().Is6() {
 			conf.InitialPacketSize = chromeInitialPacketSizeIPv6
 		}
 	}
+	// The hard ceiling decides last, after every preference and the fingerprint override.
+	// Leaving it out entirely (the pre-merge shape) silently discarded it for the default
+	// hysteria2 configuration, which runs ChromeParrot.
+	if conf.InitialPacketSizeCeiling != 0 {
+		conf.InitialPacketSize = conf.effectiveInitialPacketSize(uint16(conf.initialPacketSize()))
+	}
 	return t.doDial(ctx,
-		newSendConn(t.conn, addr, packetInfo{}, utils.DefaultLogger),
+		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger),
 		tlsConf,
 		conf,
 		initialPacketNumber,
@@ -348,14 +406,13 @@ func (t *Transport) doDial(
 
 	// The error channel needs to be buffered, as the run loop will continue running
 	// after doDial returns (if the handshake is successful).
-	// Similarly, the recreateChan needs to be buffered; in case a different case is selected.
+	// Similarly, the switchVersionChan needs to be buffered; in case a different case is selected.
 	errChan := make(chan error, 1)
-	recreateChan := make(chan errCloseForRecreating, 1)
+	switchVersionChan := make(chan errSwitchVersion, 1)
 	go func() {
 		err := conn.run()
-		var recreateErr *errCloseForRecreating
-		if errors.As(err, &recreateErr) {
-			recreateChan <- *recreateErr
+		if switchErr, ok := errors.AsType[*errSwitchVersion](err); ok {
+			switchVersionChan <- *switchErr
 			return
 		}
 		if t.isSingleUse {
@@ -377,10 +434,10 @@ func (t *Transport) doDial(
 		// wait until the Go routine that called Conn.run() returns
 		select {
 		case <-errChan:
-		case <-recreateChan:
+		case <-switchVersionChan:
 		}
 		return nil, context.Cause(ctx)
-	case params := <-recreateChan:
+	case params := <-switchVersionChan:
 		return t.doDial(ctx,
 			sendConn,
 			tlsConf,
@@ -403,22 +460,27 @@ func (t *Transport) doDial(
 
 func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 	t.initOnce.Do(func() {
-		var conn rawConn
-		if c, ok := t.Conn.(rawConn); ok {
-			conn = c
-		} else {
-			var err error
-			conn, err = wrapConnWithDF(t.Conn, t.PacketCodec == nil)
-			if err != nil {
-				t.initErr = err
-				return
-			}
+		enableDF := true
+		maxReceivePacketSize := protocol.MaxReceivePacketSize
+		if t.PacketCodec != nil {
+			enableDF = t.PacketCodec.OneToOne()
+			maxReceivePacketSize = max(
+				protocol.MaxReceivePacketSize+max(0, t.PacketCodec.Overhead()),
+				t.PacketCodec.MaxDatagramSize(),
+			)
 		}
+		rawConn, err := udp.Wrap(t.Conn, enableDF, maxReceivePacketSize)
+		if err != nil {
+			t.initErr = err
+			return
+		}
+		conn := rawConn
 		if t.PacketCodec != nil || t.PacketInterceptor != nil {
-			conn = &codecConn{rawConn: conn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}
+			conn = &codecConn{Conn: rawConn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}
 		}
 
 		t.logger = utils.DefaultLogger // TODO: make this configurable
+		t.rawConn = rawConn
 		t.conn = conn
 		t.handlers = make(map[protocol.ConnectionID]packetHandler)
 		t.resetTokens = make(map[protocol.StatelessResetToken]packetHandler)
@@ -436,7 +498,7 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		}
 
 		if t.ConnectionIDGenerator != nil {
-			t.connIDGenerator = t.ConnectionIDGenerator
+			t.connIDGenerator = &appConnIDGenerator{ConnectionIDGenerator: t.ConnectionIDGenerator}
 			t.connIDLen = t.ConnectionIDGenerator.ConnectionIDLen()
 		} else {
 			connIDLen := t.ConnectionIDLength
@@ -461,12 +523,21 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 	return t.initErr
 }
 
-// WriteTo sends a packet on the underlying connection.
+// WriteTo sends a datagram on the underlying connection, bypassing PacketCodec.
 func (t *Transport) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if err := t.init(false); err != nil {
 		return 0, err
 	}
-	return t.conn.WritePacket(b, addr, nil, 0, protocol.ECNUnsupported)
+	return t.rawConn.WritePacket(b, addr, nil, 0, protocol.ECNUnsupported)
+}
+
+// WritePacket sends a datagram on the underlying connection with the local source address
+// in info, bypassing PacketCodec.
+func (t *Transport) WritePacket(b []byte, addr net.Addr, info PacketInfo) (int, error) {
+	if err := t.init(false); err != nil {
+		return 0, err
+	}
+	return t.rawConn.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
 }
 
 func (t *Transport) runSendQueue() {
@@ -482,7 +553,7 @@ func (t *Transport) runSendQueue() {
 	}
 }
 
-// Close stops listening for UDP datagrams on the Transport.Conn.
+// Close stops listening for UDP datagrams on [Transport.Conn].
 // It abruptly terminates all existing connections, without sending a CONNECTION_CLOSE
 // to the peers. It is the application's responsibility to cleanly terminate existing
 // connections prior to calling Close.
@@ -514,7 +585,7 @@ func (t *Transport) closeServer() {
 
 	t.server = nil
 	if t.isSingleUse {
-		t.closeErr = ErrServerClosed
+		t.serverClosed = true
 	}
 
 	if len(t.handlers) == 0 {
@@ -553,15 +624,14 @@ func (t *Transport) close(e error) {
 	}
 }
 
-func (t *Transport) listen(conn rawConn) {
+func (t *Transport) listen(conn udp.Conn) {
 	for {
 		p, err := conn.ReadPacket()
-		var nerr net.Error
 		//nolint:staticcheck // SA1019 ignore this!
 		// TODO: This code is used to ignore wsa errors on Windows.
 		// Since net.Error.Temporary is deprecated as of Go 1.18, we should find a better solution.
 		// See https://github.com/quic-go/quic-go/issues/1737 for details.
-		if errors.As(err, &nerr) && nerr.Temporary() {
+		if nerr, ok := errors.AsType[net.Error](err); ok && nerr.Temporary() {
 			t.mutex.Lock()
 			closed := t.closeErr != nil
 			t.mutex.Unlock()
@@ -573,44 +643,52 @@ func (t *Transport) listen(conn rawConn) {
 		}
 		if err != nil {
 			// Windows returns an error when receiving a UDP datagram that doesn't fit into the provided buffer,
-			// Linux and darwin when an ICMP Packet Too Big arrives for a datagram sent on a connected socket.
-			if isRecvMsgSizeErr(err) {
+			// Linux and darwin when an ICMP Packet Too Big or Port Unreachable arrives for a datagram sent on a connected socket.
+			if udp.IsRecvMsgSizeErr(err) || udp.IsConnRefusedErr(err) {
 				continue
 			}
 			t.close(err)
 			return
 		}
-		t.handlePacket(p)
+		t.handlePacket(receivedPacket{
+			buffer:     p.Buffer,
+			remoteAddr: p.RemoteAddr,
+			rcvTime:    p.RcvTime,
+			data:       p.Data,
+			ecn:        p.ECN,
+			info:       p.Info,
+		})
 	}
 }
 
 func (t *Transport) maybeStopListening() {
-	if t.isSingleUse && t.closeErr != nil {
-		t.conn.SetReadDeadline(time.Now())
+	if !t.serverClosed || t.closeErr != nil {
+		return
 	}
+	t.closeErr = ErrServerClosed
+	t.conn.SetReadDeadline(time.Now())
 }
 
 func (t *Transport) handlePacket(p receivedPacket) {
 	if len(p.data) == 0 {
 		return
 	}
-	if !wire.IsPotentialQUICPacket(p.data[0]) && !wire.IsLongHeaderPacket(p.data[0]) {
+	switch {
+	case wire.IsLongHeaderPacket(p.data[0]):
+		t.handleLongHeaderPacket(p)
+	case wire.IsPotentialQUICPacket(p.data[0]):
+		t.handleShortHeaderPacket(p)
+	default:
 		t.handleNonQUICPacket(p)
-		return
 	}
+}
+
+func (t *Transport) handleShortHeaderPacket(p receivedPacket) {
 	connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
 	if err != nil {
-		t.logger.Debugf("error parsing connection ID on packet from %s: %s", p.remoteAddr, err)
-		if t.Tracer != nil {
-			t.Tracer.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
-				Trigger: qlog.PacketDropHeaderParseError,
-			})
-		}
-		p.buffer.MaybeRelease()
+		t.dropUnparseablePacket(p, err)
 		return
 	}
-
 	// If there's a connection associated with the connection ID, pass the packet there.
 	if handler, ok := (*packetHandlerMap)(t).Get(connID); ok {
 		handler.handlePacket(p)
@@ -626,27 +704,42 @@ func (t *Transport) handlePacket(p receivedPacket) {
 	if isStatelessReset := t.maybeHandleStatelessReset(p.data); isStatelessReset {
 		return
 	}
-	if !wire.IsLongHeaderPacket(p.data[0]) {
-		if statelessResetQueued := t.maybeSendStatelessReset(p); !statelessResetQueued {
-			if t.Tracer != nil {
-				t.Tracer.RecordEvent(qlog.PacketDropped{
-					Header:  qlog.PacketHeader{PacketType: qlog.PacketType1RTT},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
-					Trigger: qlog.PacketDropUnknownConnectionID,
-				})
-			}
-			p.buffer.Release()
+	if statelessResetQueued := t.maybeSendStatelessReset(p); !statelessResetQueued {
+		if t.Tracer != nil {
+			t.Tracer.RecordEvent(qlog.PacketDropped{
+				Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, PacketType: qlog.PacketType1RTT},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+				Trigger: qlog.PacketDropUnknownConnectionID,
+			})
 		}
+		p.buffer.Release()
+	}
+}
+
+func (t *Transport) handleLongHeaderPacket(p receivedPacket) {
+	connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
+	switch {
+	case errors.Is(err, protocol.ErrInvalidConnectionIDLen):
+		// Packets of other QUIC versions can use connection IDs longer than 20 bytes.
+		// They can't belong to any connection, but the server needs them to send a Version Negotiation packet.
+	case err != nil:
+		t.dropUnparseablePacket(p, err)
 		return
+	default:
+		// If there's a connection associated with the connection ID, pass the packet there.
+		if handler, ok := (*packetHandlerMap)(t).Get(connID); ok {
+			handler.handlePacket(p)
+			return
+		}
 	}
 
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	if t.server == nil { // no server set
-		t.logger.Debugf("received a packet with an unexpected connection ID %s", connID)
+		t.logger.Debugf("received a long header packet from %s without a matching connection", p.remoteAddr)
 		if t.Tracer != nil {
 			t.Tracer.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnknownConnectionID,
 			})
 		}
@@ -654,6 +747,17 @@ func (t *Transport) handlePacket(p receivedPacket) {
 		return
 	}
 	t.server.handlePacket(p)
+}
+
+func (t *Transport) dropUnparseablePacket(p receivedPacket, err error) {
+	t.logger.Debugf("error parsing connection ID on packet from %s: %s", p.remoteAddr, err)
+	if t.Tracer != nil {
+		t.Tracer.RecordEvent(qlog.PacketDropped{
+			Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+			Trigger: qlog.PacketDropHeaderParseError,
+		})
+	}
+	p.buffer.MaybeRelease()
 }
 
 func (t *Transport) maybeSendStatelessReset(p receivedPacket) (statelessResetQueued bool) {
@@ -700,7 +804,7 @@ func (t *Transport) maybeHandleStatelessReset(data []byte) bool {
 	if wire.IsLongHeaderPacket(data[0]) {
 		return false
 	}
-	if len(data) < 17 /* type byte + 16 bytes for the reset token */ {
+	if len(data) < protocol.MinReceivedStatelessResetSize {
 		return false
 	}
 
@@ -728,7 +832,7 @@ func (t *Transport) handleNonQUICPacket(p receivedPacket) {
 	default:
 		if t.Tracer != nil {
 			t.Tracer.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropDOSPrevention,
 			})
 		}
@@ -778,6 +882,22 @@ func setTLSConfigServerName(tlsConf *tls.Config, addr net.Addr, host string) {
 	tlsConf.ServerName = h
 }
 
+// appConnIDGenerator wraps a ConnectionIDGenerator provided by the application.
+// It interprets the zero ConnectionID as a zero-length connection ID.
+type appConnIDGenerator struct {
+	ConnectionIDGenerator
+}
+
+var _ ConnectionIDGenerator = &appConnIDGenerator{}
+
+func (g *appConnIDGenerator) GenerateConnectionID() (ConnectionID, error) {
+	c, err := g.ConnectionIDGenerator.GenerateConnectionID()
+	if err == nil && !c.Valid() {
+		return protocol.ZeroLengthConnectionID, nil
+	}
+	return c, err
+}
+
 func (t *Transport) SetCreatedConn(createdConn bool) {
 	t.createdConn = createdConn
 }
@@ -799,7 +919,9 @@ func (h *packetHandlerMap) Add(id protocol.ConnectionID, handler packetHandler) 
 		return false
 	}
 	h.handlers[id] = handler
-	h.logger.Debugf("Adding connection ID %s.", id)
+	if h.logger.Debug() {
+		h.logger.Debugf("Adding connection ID %s.", id)
+	}
 	return true
 }
 
@@ -832,13 +954,18 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	}
 	h.handlers[clientDestConnID] = handler
 	h.handlers[newConnID] = handler
-	h.logger.Debugf("Adding connection IDs %s and %s for a new connection.", clientDestConnID, newConnID)
+	if h.logger.Debug() {
+		h.logger.Debugf("Adding connection IDs %s and %s for a new connection.", clientDestConnID, newConnID)
+	}
 	return true
 }
 
 func (h *packetHandlerMap) Remove(id protocol.ConnectionID) {
 	h.mutex.Lock()
 	delete(h.handlers, id)
+	if len(h.handlers) == 0 {
+		(*Transport)(h).maybeStopListening()
+	}
 	h.mutex.Unlock()
 	h.logger.Debugf("Removing connection ID %s.", id)
 }
@@ -851,7 +978,7 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 	var handler packetHandler
 	if connClosePacket != nil {
 		handler = newClosedLocalConn(
-			func(addr net.Addr, info packetInfo) {
+			func(addr net.Addr, info udp.PacketInfo) {
 				select {
 				case h.closeQueue <- closePacket{payload: connClosePacket, addr: addr, info: info}:
 				default:

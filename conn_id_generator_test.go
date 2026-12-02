@@ -51,18 +51,10 @@ func newTestConnIDGenerator() *connIDGenerator {
 	}
 }
 
-func runnerCallbacks(runner connRunner) connRunnerCallbacks {
-	return connRunnerCallbacks{
-		AddConnectionID:    func(protocol.ConnectionID) {},
-		RemoveConnectionID: func(protocol.ConnectionID) {},
-		ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
-	}
-}
-
 func TestTheConnIDRunnerTableIsSafeToAttachRotateAndRetireConcurrently(t *testing.T) {
 	generator := newTestConnIDGenerator()
 	// One runner is attached from the start, like the transport a connection is dialed on.
-	generator.AddConnRunner(&recordingConnRunner{}, runnerCallbacks(nil))
+	generator.AddConnRunner(&recordingConnRunner{}, &pathReceiver{})
 
 	const iterations = 300
 	var waitGroup sync.WaitGroup
@@ -88,7 +80,7 @@ func TestTheConnIDRunnerTableIsSafeToAttachRotateAndRetireConcurrently(t *testin
 		<-start
 		for iteration := 0; iteration < iterations; iteration++ {
 			runner := &recordingConnRunner{}
-			generator.AddConnRunner(runner, runnerCallbacks(runner))
+			generator.AddConnRunner(runner, &pathReceiver{})
 			generator.addConnectionID(protocol.ParseConnectionID([]byte{5, 5, 5, 5}))
 		}
 	}()
@@ -101,7 +93,7 @@ func TestTheConnIDRunnerTableIsSafeToAttachRotateAndRetireConcurrently(t *testin
 			<-start
 			for iteration := 0; iteration < iterations; iteration++ {
 				retired := &recordingConnRunner{}
-				generator.AddConnRunner(retired, runnerCallbacks(retired))
+				generator.AddConnRunner(retired, &pathReceiver{})
 				generator.RemoveConnRunner(retired)
 			}
 		}()
@@ -113,7 +105,7 @@ func TestTheConnIDRunnerTableIsSafeToAttachRotateAndRetireConcurrently(t *testin
 	// A retired runner must not be in the table afterwards: that is the property that keeps a
 	// rotation from re-registering the connection on a socket that is about to be closed.
 	retired := &recordingConnRunner{}
-	generator.AddConnRunner(retired, runnerCallbacks(retired))
+	generator.AddConnRunner(retired, &pathReceiver{})
 	generator.RemoveConnRunner(retired)
 	generator.runnerMu.Lock()
 	_, stillRegistered := generator.connRunners[retired]

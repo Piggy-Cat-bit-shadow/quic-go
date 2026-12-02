@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/quic-go/internal/protocol"
 	"github.com/sagernet/quic-go/internal/wire"
 )
 
@@ -155,7 +156,7 @@ func TestCopyingDatagramHasNoOwner(t *testing.T) {
 // else will ever release it. With a 32-entry queue and a session re-established on every network
 // change, a missing drain is a leak that grows with reconnects.
 func TestQueueCloseReleasesEveryQueuedFrame(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 
 	const queued = 8
 	owners := make([]*countingOwner, 0, queued)
@@ -187,7 +188,7 @@ func TestQueueCloseReleasesEveryQueuedFrame(t *testing.T) {
 // TestQueueCloseWithEmptyQueueIsSafe covers the ordinary case, so the drain cannot be the thing that
 // breaks a normal shutdown.
 func TestQueueCloseWithEmptyQueueIsSafe(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	queue.CloseWithError(errors.New("nothing queued"))
 }
 
@@ -208,7 +209,7 @@ func TestQueueCloseWithEmptyQueueIsSafe(t *testing.T) {
 // together and takes the closed branch.
 func TestQueueAddAfterCloseAlwaysRejects(t *testing.T) {
 	// The empty-queue case first: space IS available, so only the closed flag can reject it.
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	queue.CloseWithError(errors.New("closed"))
 
 	owner := &countingOwner{payload: []byte("must be rejected")}
@@ -229,7 +230,7 @@ func TestQueueAddAfterCloseAlwaysRejects(t *testing.T) {
 // TestQueueAddBlockedOnClosedQueueRejects proves the OTHER half: a caller blocked for space when the
 // connection closes is rejected and keeps its buffer.
 func TestQueueAddBlockedOnClosedQueueRejects(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	for range maxDatagramSendQueueLen {
 		frame := &wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, 8)}
 		if err := queue.Add(frame); err != nil {
@@ -265,7 +266,7 @@ func TestQueueAddBlockedOnClosedQueueRejects(t *testing.T) {
 // A frame the packetizer cannot fit is removed from the queue and never serialized, so the release
 // in Append never runs for it. Without DiscardFront that payload would be stranded in the pool.
 func TestDiscardFrontReleasesWithoutSerializing(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	owner := &countingOwner{payload: make([]byte, 32)}
 	frame := &wire.DatagramFrame{DataLenPresent: true, Data: owner.payload}
 	frame.SetOwner(owner)
@@ -292,7 +293,7 @@ func TestDiscardFrontReleasesWithoutSerializing(t *testing.T) {
 // Pop queues a frame for serialization; its payload must still be readable afterwards, because the
 // packet builder has not run yet.
 func TestPopDoesNotRelease(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	owner := &countingOwner{payload: []byte("still needed")}
 	frame := &wire.DatagramFrame{DataLenPresent: true, Data: owner.payload}
 	frame.SetOwner(owner)
@@ -329,7 +330,7 @@ func TestPopDoesNotRelease(t *testing.T) {
 // Every frame the queue ACCEPTED must be released by the queue; the one it rejected must remain the
 // caller's. No frame may be released twice and none may be left unreleased.
 func TestQueueFullThenCloseLeavesNoOwnerStranded(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 
 	accepted := make([]*countingOwner, 0, maxDatagramSendQueueLen)
 	for range maxDatagramSendQueueLen {
@@ -391,7 +392,7 @@ func TestQueueFullThenCloseLeavesNoOwnerStranded(t *testing.T) {
 // Setting the closed flag up front would also not work, because AddBatch checks it before the
 // capacity test, so the call would return without ever reaching the logic under test.
 func TestAddBatchIsAllOrNothingWhileBlocked(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 
 	const roomLeft = 2
 	for range maxDatagramSendQueueLen - roomLeft {
@@ -472,7 +473,7 @@ checked:
 // TestAddBatchRejectsBatchLargerThanQueue proves an oversized batch fails fast instead of blocking
 // forever waiting for room that no drain can ever create.
 func TestAddBatchRejectsBatchLargerThanQueue(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	frames := make([]*wire.DatagramFrame, maxDatagramSendQueueLen+1)
 	owners := make([]*countingOwner, len(frames))
 	for i := range frames {
@@ -497,7 +498,7 @@ func TestAddBatchRejectsBatchLargerThanQueue(t *testing.T) {
 // and exactly one scheduling signal for the whole batch.
 func TestAddBatchQueuesEveryFrameAndSignalsOnce(t *testing.T) {
 	var signals int
-	queue := newDatagramQueue(func() { signals++ }, nil)
+	queue := newDatagramQueue(func() { signals++ }, nil, nil)
 
 	const n = 8
 	owners := make([]*countingOwner, n)
@@ -544,7 +545,7 @@ func TestAddBatchQueuesEveryFrameAndSignalsOnce(t *testing.T) {
 // TestAddBatchEmptyIsNoOp keeps the degenerate call from signalling or erroring.
 func TestAddBatchEmptyIsNoOp(t *testing.T) {
 	var signals int
-	queue := newDatagramQueue(func() { signals++ }, nil)
+	queue := newDatagramQueue(func() { signals++ }, nil, nil)
 	if err := queue.AddBatch(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +557,7 @@ func TestAddBatchEmptyIsNoOp(t *testing.T) {
 // TestAddBatchAfterCloseRejectsEverything mirrors TestQueueAddAfterCloseAlwaysRejects for the batch
 // path: a closed queue must take no part of a batch.
 func TestAddBatchAfterCloseRejectsEverything(t *testing.T) {
-	queue := newDatagramQueue(func() {}, nil)
+	queue := newDatagramQueue(func() {}, nil, nil)
 	queue.CloseWithError(errors.New("closed"))
 
 	owners := make([]*countingOwner, 4)
@@ -583,12 +584,12 @@ func TestAddBatchAfterCloseRejectsEverything(t *testing.T) {
 // behavioural rather than proxies for the implementation.
 func newBatchTestConn() *Conn {
 	c := &Conn{
-		datagramQueue: newDatagramQueue(func() {}, nil),
+		datagramQueue: newDatagramQueue(func() {}, nil, nil),
 		config:        &Config{EnableDatagrams: true, AssumePeerMaxDatagramFrameSize: 1200},
-		// peerMaxDatagramFrameSize dereferences this, so a nil value panics before the ownership
-		// logic under test is reached.
-		peerParams: &wire.TransportParameters{},
 	}
+	// peerMaxDatagramFrameSize dereferences this, so a nil value panics before the ownership
+	// logic under test is reached.
+	c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: protocol.InvalidByteCount})
 	// validateDatagramSize also consults the learned payload ceiling, which only the handshake
 	// normally sets. Without this every payload reads as oversized.
 	c.maxPayloadSizeEstimate.Store(1200)

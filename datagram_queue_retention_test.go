@@ -15,7 +15,7 @@ import (
 // payload lived until the queue was reallocated. Bounded (128 entries) but it makes a drained
 // connection's heap indistinguishable from a full one.
 func TestDatagramQueueClearsDeliveredPayloadSlot(t *testing.T) {
-	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 	queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte{0xA1}})
 	queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte{0xB2}})
 

@@ -7,8 +7,8 @@ import (
 )
 
 // Application-limited is decided from whether any active stream can actually produce data.
-// A stream parked behind flow control stays in activeStreams but must not make the connection
-// look application-limited (upstream v0.61.0-sing-box-mod.12).
+// A stream parked behind flow control must not make the connection look application-limited
+// (upstream v0.61.0-sing-box-mod.12).
 func TestHasUnblockedStreamDataDistinguishesBlockedStreams(t *testing.T) {
 	f := newFramer(nil)
 	if f.HasUnblockedStreamData() {
@@ -16,18 +16,20 @@ func TestHasUnblockedStreamDataDistinguishesBlockedStreams(t *testing.T) {
 	}
 
 	blocked := protocol.StreamID(4)
-	f.activeStreams[blocked] = nil
+	f.activeStreams[blocked] = queuedStream{}
 	if !f.HasUnblockedStreamData() {
 		t.Fatal("an active stream with no recorded block reports no unblocked data")
 	}
 
-	f.blockedStreams[blocked] = struct{}{}
+	// A stream parked behind connection-level flow control is moved out of activeStreams.
+	delete(f.activeStreams, blocked)
+	f.connBlockedStreams[blocked] = nil
 	if f.HasUnblockedStreamData() {
 		t.Fatal("a stream parked behind flow control was reported as unblocked")
 	}
 
 	ready := protocol.StreamID(8)
-	f.activeStreams[ready] = nil
+	f.activeStreams[ready] = queuedStream{}
 	if !f.HasUnblockedStreamData() {
 		t.Fatal("a second, unblocked stream was not counted")
 	}

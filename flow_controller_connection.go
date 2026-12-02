@@ -1,7 +1,6 @@
 package quic
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 
@@ -31,6 +30,7 @@ func newConnectionFlowController(
 	logger utils.Logger,
 ) *connectionFlowController {
 	return &connectionFlowController{
+		lastBlockedAt: protocol.InvalidByteCount,
 		receiveFlowController: receiveFlowController{
 			rttStats:             rttStats,
 			receiveWindow:        receiveWindow,
@@ -121,6 +121,14 @@ func (c *connectionFlowController) SendWindowSize() protocol.ByteCount {
 	return c.sendWindow - c.bytesSent
 }
 
+// IsBlocked says if the connection flow control limit is reached.
+func (c *connectionFlowController) IsBlocked() bool {
+	c.sendMutex.Lock()
+	defer c.sendMutex.Unlock()
+
+	return c.bytesSent >= c.sendWindow
+}
+
 // IsNewlyBlocked says if it is newly blocked by connection flow control.
 // For every offset, it only returns true once.
 // If it is blocked, the offset is returned.
@@ -169,18 +177,11 @@ func (c *connectionFlowController) EnsureMinimumWindowSize(inc protocol.ByteCoun
 // Reset rests the flow controller. This happens when 0-RTT is rejected.
 // All stream data is invalidated, it's as if we had never opened a stream and never sent any data.
 // At that point, we only have sent stream data, but we didn't have the keys to open 1-RTT keys yet.
-func (c *connectionFlowController) Reset() error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	if c.bytesRead > 0 || c.highestReceived > 0 || !c.epochStartTime.IsZero() {
-		return errors.New("flow controller reset after reading data")
-	}
+func (c *connectionFlowController) Reset() {
 	c.sendMutex.Lock()
 	defer c.sendMutex.Unlock()
 
 	c.bytesSent = 0
-	c.lastBlockedAt = 0
+	c.lastBlockedAt = protocol.InvalidByteCount
 	c.sendWindow = 0
-	return nil
 }

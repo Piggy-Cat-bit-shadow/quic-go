@@ -23,7 +23,7 @@ const (
 	chromeInitialPacketSizeIPv6 = chromeInitialPacketSize - 20
 	// max_udp_payload_size: what we are willing to receive, which differs from
 	// what we send.
-	chromeMaxUDPPayloadSize = 1472
+	chromeMaxUDPPayloadSize = protocol.MaxReceivePacketSize
 	// DATAGRAM support is always advertised, so ChromeParrot forces datagrams on
 	// rather than leave the fingerprint a parameter short.
 	chromeMaxDatagramFrameSize = 65536
@@ -32,7 +32,7 @@ const (
 // chromeParrotTransportParameters adjusts the transport parameters advertised by
 // a Chrome-parroting client. The omitted ones are reset to their protocol
 // defaults, so what we imply by omission matches how we actually behave.
-func chromeParrotTransportParameters(params *wire.TransportParameters) {
+func chromeParrotTransportParameters(params *wire.TransportParameters, version protocol.Version) {
 	params.MaxUDPPayloadSize = chromeMaxUDPPayloadSize
 	params.MaxDatagramFrameSize = chromeMaxDatagramFrameSize
 	params.MaxAckDelay = protocol.DefaultMaxAckDelay
@@ -40,6 +40,7 @@ func chromeParrotTransportParameters(params *wire.TransportParameters) {
 	params.DisableActiveMigration = false
 	params.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
 	params.ChromeFingerprint = true
+	params.ChromeVersion = version
 }
 
 // ZeroLengthConnectionIDGenerator generates zero-length connection IDs, as a

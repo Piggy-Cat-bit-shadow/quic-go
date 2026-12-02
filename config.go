@@ -22,6 +22,13 @@ func (c *Config) maxRetryTokenAge() time.Duration {
 	return c.handshakeTimeout()
 }
 
+func (c *Config) initialPacketSize() protocol.ByteCount {
+	if c.InitialPacketSize == 0 {
+		return protocol.InitialPacketSize
+	}
+	return protocol.ByteCount(c.InitialPacketSize)
+}
+
 func validateConfig(config *Config) error {
 	if config == nil {
 		return nil
@@ -56,6 +63,7 @@ func validateConfig(config *Config) error {
 
 // populateConfig populates fields in the quic.Config with their default values, if none are set
 // it may be called with nil
+// InitialPacketSize keeps zero to distinguish the default from an explicit packet-size floor.
 func populateConfig(config *Config) *Config {
 	if config == nil {
 		config = &Config{}
@@ -100,45 +108,6 @@ func populateConfig(config *Config) *Config {
 	} else if maxIncomingUniStreams < 0 {
 		maxIncomingUniStreams = 0
 	}
-	initialPacketSize := config.InitialPacketSize
-	if initialPacketSize == 0 {
-		initialPacketSize = protocol.InitialPacketSize
-	}
-	enableDatagrams := config.EnableDatagrams
-	omitMaxDatagramFrameSize := config.OmitMaxDatagramFrameSize
-	if config.ChromeParrot {
-		// Chrome always advertises DATAGRAM support, so enable it and never omit
-		// the transport parameter; leaving it out would be one parameter short of
-		// Chrome's set.
-		enableDatagrams = true
-		omitMaxDatagramFrameSize = false
-		// Chrome pins these, so anything the caller asked for is overridden.
-		idleTimeout = chromeMaxIdleTimeout
-		initialStreamReceiveWindow = chromeInitialMaxStreamData
-		initialConnectionReceiveWindow = chromeInitialMaxData
-		maxIncomingStreams = chromeMaxIncomingStreams
-		maxIncomingUniStreams = chromeMaxIncomingUniStreams
-		initialPacketSize = chromeInitialPacketSize
-		// The auto-tuning ceilings must not sit below the starting windows.
-		maxStreamReceiveWindow = max(maxStreamReceiveWindow, initialStreamReceiveWindow)
-		maxConnectionReceiveWindow = max(maxConnectionReceiveWindow, initialConnectionReceiveWindow)
-	}
-
-	// The hard ceiling decides last, after every preference and default above.
-	//
-	// The ordering is the whole point. ChromeParrot replaces initialPacketSize
-	// with its fingerprint size (1250) and never reads any ceiling, so a ceiling
-	// applied before this point - which is what an earlier design did by reusing
-	// DisablePathMTUDiscovery as the signal - is silently discarded for the
-	// default hysteria2 configuration. Applied after, it cannot be: a fingerprint
-	// is a preference and a proven path capacity is a constraint.
-	//
-	// This value is what every later consumer reads: the sent packet handler, the
-	// packet size estimate, CipherSuite's maxPacketSize and the MTU discoverer's
-	// starting size all take config.InitialPacketSize, so the clamp reaches the
-	// wire without a second mechanism.
-	initialPacketSize = clampToInitialPacketSizeCeiling(initialPacketSize, config.InitialPacketSizeCeiling)
-
 	return &Config{
 		GetConfigForClient:               config.GetConfigForClient,
 		Versions:                         versions,
@@ -152,11 +121,12 @@ func populateConfig(config *Config) *Config {
 		AllowConnectionWindowIncrease:    config.AllowConnectionWindowIncrease,
 		MaxIncomingStreams:               maxIncomingStreams,
 		MaxIncomingUniStreams:            maxIncomingUniStreams,
+		RequireStreamCreditRelease:       config.RequireStreamCreditRelease,
 		TokenStore:                       config.TokenStore,
-		EnableDatagrams:                  enableDatagrams,
-		OmitMaxDatagramFrameSize:         omitMaxDatagramFrameSize,
+		EnableDatagrams:                  config.EnableDatagrams,
+		OmitMaxDatagramFrameSize:         config.OmitMaxDatagramFrameSize,
 		AssumePeerMaxDatagramFrameSize:   config.AssumePeerMaxDatagramFrameSize,
-		InitialPacketSize:                initialPacketSize,
+		InitialPacketSize:                config.InitialPacketSize,
 		InitialPacketSizeCeiling:         config.InitialPacketSizeCeiling,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
@@ -174,6 +144,14 @@ func populateConfig(config *Config) *Config {
 // It never RAISES a size: the ceiling states what the path can carry, so a size
 // already below it is what the caller asked for and is none of this function's
 // business.
+// effectiveInitialPacketSize applies the ceiling to an already-resolved preference.
+//
+// The caller must resolve every override first (defaults, then ChromeParrot): the ceiling is a
+// constraint on the final size, not a value that competes with them.
+func (c *Config) effectiveInitialPacketSize(resolved uint16) uint16 {
+	return clampToInitialPacketSizeCeiling(resolved, c.InitialPacketSizeCeiling)
+}
+
 func clampToInitialPacketSizeCeiling(packetSize uint16, ceiling uint16) uint16 {
 	if ceiling == 0 || packetSize <= ceiling {
 		return packetSize

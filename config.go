@@ -168,6 +168,17 @@ func (c *Config) applyInitialPacketSizeCeiling() {
 	c.InitialPacketSize = c.effectiveInitialPacketSize(uint16(c.initialPacketSize()))
 }
 
+// prepareServerConfig resolves defaults and applies the same hard path
+// ceiling that Transport.dial applies after its fingerprint overrides.
+// Servers have no dial-time fingerprint override, so this is the final
+// preference resolution for both the listener's config and per-client
+// GetConfigForClient configs.
+func prepareServerConfig(config *Config) *Config {
+	config = populateConfig(config)
+	config.applyInitialPacketSizeCeiling()
+	return config
+}
+
 func clampToInitialPacketSizeCeiling(packetSize uint16, ceiling uint16) uint16 {
 	if ceiling == 0 || packetSize <= ceiling {
 		return packetSize

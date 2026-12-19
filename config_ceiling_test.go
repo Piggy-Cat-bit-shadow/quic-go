@@ -226,3 +226,39 @@ func TestMaxGrowablePacketSizeHonoursTheCeiling(t *testing.T) {
 		})
 	}
 }
+
+// TestPrepareServerConfigAppliesInitialPacketSizeCeiling pins the server-side
+// half of the hard ceiling. A listener config and a config returned by
+// GetConfigForClient both pass through this resolver; before it existed they
+// only called populateConfig, so a server could initialize its send packet
+// handler and initial packets with the unclamped preference.
+func TestPrepareServerConfigAppliesInitialPacketSizeCeiling(t *testing.T) {
+	cases := []struct {
+		name       string
+		configured uint16
+		ceiling    uint16
+		want       uint16
+	}{
+		{name: "listener preference lowered to ceiling", configured: 1400, ceiling: 1232, want: 1232},
+		{name: "library default 1280 is lowered to ceiling", configured: 0, ceiling: 1232, want: 1232},
+		{name: "preference below ceiling is unchanged", configured: 1200, ceiling: 1232, want: 1200},
+		{name: "equal values are unchanged", configured: 1232, ceiling: 1232, want: 1232},
+		{name: "no ceiling keeps preference", configured: 1400, ceiling: 0, want: 1400},
+		{name: "no ceiling and no preference keeps default semantics", configured: 0, ceiling: 0, want: 0},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			input := &Config{InitialPacketSize: testCase.configured, InitialPacketSizeCeiling: testCase.ceiling}
+			resolved := prepareServerConfig(input)
+			require.Equal(t, testCase.want, resolved.InitialPacketSize)
+			require.Equal(t, testCase.ceiling, resolved.InitialPacketSizeCeiling)
+			require.Equal(t, testCase.configured, input.InitialPacketSize,
+				"resolve into a populated copy instead of mutating the caller's config")
+			wantInitial := testCase.want
+			if wantInitial == 0 {
+				wantInitial = uint16(protocol.InitialPacketSize)
+			}
+			require.Equal(t, protocol.ByteCount(wantInitial), resolved.initialPacketSize())
+		})
+	}
+}

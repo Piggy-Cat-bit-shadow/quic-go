@@ -789,7 +789,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			s.refuseNewConn(p, hdr)
 			return nil
 		}
-		config = populateConfig(conf)
+		config = prepareServerConfig(conf)
 	}
 
 	var conn *wrappedConn

@@ -677,3 +677,32 @@ func TestSendDatagramsOwnedRejectsOversizeWholeBatch(t *testing.T) {
 		t.Fatal("no frame may be queued when the batch is rejected")
 	}
 }
+
+// TestSendDatagramsOwnedRejectsBatchLargerThanQueueWithoutOwnershipMovement pins the batch-size
+// boundary at the public Conn API. The queue can only hold maxDatagramSendQueueLen frames, so a
+// larger batch is rejected as a whole (the same all-or-nothing rule as an oversized entry):
+// nothing queued, no owner released, and every payload still readable by the caller.
+func TestSendDatagramsOwnedRejectsBatchLargerThanQueueWithoutOwnershipMovement(t *testing.T) {
+	c := newBatchTestConn()
+	n := maxDatagramSendQueueLen + 1
+	payloads := make([][]byte, n)
+	owners := make([]DatagramOwner, n)
+	counters := make([]*countingOwner, n)
+	for i := range n {
+		payloads[i] = []byte{byte(i)}
+		counters[i] = &countingOwner{payload: payloads[i]}
+		owners[i] = counters[i]
+	}
+	err := c.SendDatagramsOwned(payloads, owners)
+	if err == nil {
+		t.Fatalf("a %d-payload batch exceeds the %d-frame queue and must be rejected", n, maxDatagramSendQueueLen)
+	}
+	if got := c.datagramQueue.sendQueue.Len(); got != 0 {
+		t.Fatalf("a rejected oversized batch queued %d frames", got)
+	}
+	for i, owner := range counters {
+		if got := owner.releaseCount(); got != 0 {
+			t.Fatalf("owner %d was released %d times by a rejected batch", i, got)
+		}
+	}
+}

@@ -3479,6 +3479,10 @@ func (c *Conn) SendDatagramOwned(p []byte, owner DatagramOwner) error {
 // The whole batch is validated before anything is queued, so a single oversized or ownerless entry
 // rejects the batch without any frame having been queued and without any ownership moving.
 //
+// A batch may contain at most 32 payloads, the DATAGRAM send-queue capacity. A larger batch is
+// rejected as a whole without transferring ownership, since it could never fit in the queue at
+// once; callers with larger bursts have to split them into separately admitted batches.
+//
 // # Why batch at all
 //
 // The sender is bursty by construction: sing-tun's dispatch stage collects a whole read burst and

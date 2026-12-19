@@ -1,11 +1,14 @@
 package http3
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/http3/qlog"
+	"github.com/sagernet/quic-go/qlogwriter"
 	"github.com/sagernet/quic-go/quicvarint"
 )
 
@@ -508,6 +511,154 @@ func TestSendDatagramsOwnedCopyingTransfersAcceptedBatchOnce(t *testing.T) {
 		}
 		if p.start != 0 || string(p.Bytes()) != string(originals[i]) {
 			t.Fatalf("payload %d original changed after copy transfer: start=%d bytes=%q", i, p.start, p.Bytes())
+		}
+	}
+}
+
+// captureDatagramQlog is a minimal qlogwriter.Recorder; only RecordEvent is
+// observed. It is deliberately not goroutine-safe: the copying helper records
+// on the calling goroutine, before it submits the batch.
+type captureDatagramQlog struct {
+	events []qlogwriter.Event
+}
+
+func (r *captureDatagramQlog) RecordEvent(event qlogwriter.Event) {
+	r.events = append(r.events, event)
+}
+
+func (r *captureDatagramQlog) Close() error { return nil }
+
+// TestSendDatagramsOwnedCopyingQlogAndCopiedBytesAreIndependent checks the
+// copying path at its ownership hand-off point. The send function receives
+// the newly allocated wires, and before it consumes them it overwrites the
+// caller's buffers with poison. If the helper had passed the caller's
+// buffers through instead of framing fresh copies, the wires would change
+// underneath it. The qlog events must also describe the same datagrams the
+// old per-payload sendDatagram recorded: one DatagramCreated per payload,
+// with total length including the quarter-stream-ID prefix and payload
+// length excluding it.
+func TestSendDatagramsOwnedCopyingQlogAndCopiedBytesAreIndependent(t *testing.T) {
+	const streamID = quic.StreamID(4 * 12345) // 2-byte quarter-stream-ID prefix
+	prefixLen := quicvarint.Len(uint64(streamID / 4))
+	originals := [][]byte{{}, []byte("one"), bytes.Repeat([]byte{0xab}, 17)}
+	payloads := make([]OwnedDatagramPayload, len(originals))
+	for i, original := range originals {
+		payloads[i] = newTestOwningPayload(original, 0)
+	}
+
+	qlogger := &captureDatagramQlog{}
+	captured := make([][]byte, len(originals))
+	calls := 0
+	send := func(raw [][]byte, owners []quic.DatagramOwner) error {
+		calls++
+		if len(raw) != len(originals) || len(owners) != len(originals) {
+			t.Fatalf("framing produced raw=%d owners=%d, want %d", len(raw), len(owners), len(originals))
+		}
+		for i := range raw {
+			owner := owners[i].(*testOwningPayload)
+			if owner.releases != 0 {
+				t.Fatalf("payload %d was released before the transport consumed its wire bytes", i)
+			}
+			want := append(quicvarint.Append(nil, uint64(streamID/4)), originals[i]...)
+			if !bytes.Equal(raw[i], want) {
+				t.Fatalf("wire %d = %x, want %x", i, raw[i], want)
+			}
+			if len(owner.Bytes()) > 0 && &raw[i][len(raw[i])-1] == &owner.Bytes()[len(owner.Bytes())-1] {
+				t.Fatalf("wire %d aliases the caller's payload buffer", i)
+			}
+			captured[i] = append([]byte(nil), raw[i]...)
+			// The transport still has to serialize raw[i]. Poisoning the
+			// original must not be observable through the copy.
+			for j := range owner.storage {
+				owner.storage[j] = 0xEE
+			}
+			if !bytes.Equal(raw[i], want) {
+				t.Fatalf("wire %d changed after the caller's buffer was poisoned: %x", i, raw[i])
+			}
+			owners[i].Release()
+			if owner.releases != 1 {
+				t.Fatalf("payload %d releases=%d after serialization, want 1", i, owner.releases)
+			}
+		}
+		return nil
+	}
+
+	if err := sendDatagramsOwnedCopying(streamID, payloads, qlogger, send); err != nil {
+		t.Fatalf("copying batch returned %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("copying batch made %d send calls, want 1", calls)
+	}
+	for i := range captured {
+		want := append(quicvarint.Append(nil, uint64(streamID/4)), originals[i]...)
+		if !bytes.Equal(captured[i], want) {
+			t.Fatalf("captured wire %d = %x, want %x", i, captured[i], want)
+		}
+	}
+	if len(qlogger.events) != len(originals) {
+		t.Fatalf("qlog recorded %d events, want one per payload (%d)", len(qlogger.events), len(originals))
+	}
+	for i, event := range qlogger.events {
+		created, ok := event.(qlog.DatagramCreated)
+		if !ok {
+			t.Fatalf("qlog event %d has type %T, want qlog.DatagramCreated", i, event)
+		}
+		if created.QuarterStreamID != uint64(streamID/4) {
+			t.Fatalf("qlog event %d quarter stream ID=%d, want %d", i, created.QuarterStreamID, streamID/4)
+		}
+		if created.Raw.Length != prefixLen+len(originals[i]) {
+			t.Fatalf("qlog event %d raw length=%d, want %d", i, created.Raw.Length, prefixLen+len(originals[i]))
+		}
+		if created.Raw.PayloadLength != len(originals[i]) {
+			t.Fatalf("qlog event %d payload length=%d, want %d", i, created.Raw.PayloadLength, len(originals[i]))
+		}
+	}
+}
+
+// TestSendDatagramsOwnedCopyingRefusalFromClosedConnectionPreservesCallerBuffers
+// is the closed-connection side of the copying path: the transport refuses
+// the one batch without transferring ownership. Zero owners may be released,
+// every buffer must retain both its layout and its bytes so a capsule
+// fallback can use it, and the framing must still have been submitted as one
+// batch (not as a loop that could have partially queued earlier payloads).
+func TestSendDatagramsOwnedCopyingRefusalFromClosedConnectionPreservesCallerBuffers(t *testing.T) {
+	const streamID = quic.StreamID(4 * 12345)
+	originals := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
+	payloads := make([]OwnedDatagramPayload, len(originals))
+	for i, original := range originals {
+		payloads[i] = newTestOwningPayload(original, 0)
+	}
+	closed := errors.New("connection closed while waiting for send-queue room")
+	calls := 0
+	send := func(raw [][]byte, owners []quic.DatagramOwner) error {
+		calls++
+		if len(raw) != len(originals) || len(owners) != len(originals) {
+			t.Fatalf("framing produced raw=%d owners=%d, want %d", len(raw), len(owners), len(originals))
+		}
+		for i := range raw {
+			gotQSID, consumed, err := quicvarint.Parse(raw[i])
+			if err != nil || gotQSID != uint64(streamID/4) {
+				t.Fatalf("wire %d prefix=(%d,%v), want %d: %v", i, gotQSID, err, streamID/4, err)
+			}
+			if !bytes.Equal(raw[i][consumed:], originals[i]) {
+				t.Fatalf("wire %d payload=%q, want %q", i, raw[i][consumed:], originals[i])
+			}
+		}
+		return closed
+	}
+	if err := sendDatagramsOwnedCopying(streamID, payloads, nil, send); !errors.Is(err, closed) {
+		t.Fatalf("copying batch error=%v, want %v", err, closed)
+	}
+	if calls != 1 {
+		t.Fatalf("copying batch made %d send calls, want 1", calls)
+	}
+	for i, owner := range payloads {
+		p := owner.(*testOwningPayload)
+		if p.releases != 0 {
+			t.Fatalf("payload %d released %d times after the transport refused the batch", i, p.releases)
+		}
+		if p.start != 0 || !bytes.Equal(p.Bytes(), originals[i]) {
+			t.Fatalf("payload %d changed after refusal: start=%d bytes=%x", i, p.start, p.Bytes())
 		}
 	}
 }

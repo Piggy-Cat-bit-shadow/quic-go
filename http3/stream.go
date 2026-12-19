@@ -444,7 +444,8 @@ func (s *Stream) SendDatagramOwned(payload OwnedDatagramPayload) error {
 //
 // This exists so a burst can be handed over in one call. The per-datagram cost it removes is the
 // send-queue lock and the send scheduling signal, which are charged once per batch instead of once
-// per datagram.
+// per datagram. A batch may contain at most 32 payloads (the transport's DATAGRAM send-queue
+// capacity); a larger batch is rejected as a whole without taking ownership.
 func (s *Stream) SendDatagramsOwned(payloads []OwnedDatagramPayload) error {
 	// TODO: reject if datagrams are not negotiated (yet)
 	return s.datagramStream.sendDatagramsOwned(payloads)
@@ -631,6 +632,7 @@ func (s *RequestStream) SendDatagramOwned(payload OwnedDatagramPayload) error {
 // Ownership is all-or-nothing, as documented on quic.Conn.SendDatagramsOwned. A nil return means
 // the transport owns every payload; a non-nil return means the caller still owns all of them, with
 // their bytes exactly as passed in, so the batch can be retried or carried in capsules instead.
+// A batch may contain at most 32 payloads; larger bursts have to be split by the caller.
 func (s *RequestStream) SendDatagramsOwned(payloads []OwnedDatagramPayload) error {
 	return s.str.SendDatagramsOwned(payloads)
 }

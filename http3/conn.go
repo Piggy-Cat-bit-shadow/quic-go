@@ -465,12 +465,14 @@ func (c *rawConn) sendDatagramOwned(streamID quic.StreamID, payload OwnedDatagra
 // So every payload is prefixed first, and if ANY single send fails the prefix is rolled back off
 // every payload in the batch, restoring exactly the bytes the caller passed in.
 //
-// # "All-or-nothing" describes ownership, not transmission
+// # "All-or-nothing" describes admission and ownership
 //
-// A batch that fails on its third payload has already queued the first two, and those are sent.
-// That is unavoidable and correct: DATAGRAM delivery is best-effort by definition (RFC 9221). What
-// the caller is guaranteed is that a non-nil return means it owns all of its buffers again, in the
+// The transport validates the whole batch before queueing any frame. A non-nil return therefore
+// means no frame of the batch was queued and the caller owns all of its buffers again, in the
 // state it passed them, so it can retry or fall back to capsules without double-releasing.
+// Admission still does not promise delivery: DATAGRAM delivery is best-effort by definition
+// (RFC 9221). A batch larger than the transport's send-queue capacity (32 payloads) is rejected
+// as a whole; callers with larger bursts have to split them into separately admitted batches.
 func (c *rawConn) sendDatagramsOwned(streamID quic.StreamID, payloads []OwnedDatagramPayload) error {
 	if len(payloads) == 0 {
 		return nil

@@ -480,16 +480,7 @@ func (c *rawConn) sendDatagramsOwned(streamID quic.StreamID, payloads []OwnedDat
 	// A payload that cannot take the prefix makes the WHOLE batch take the copying route, so a batch
 	// is never split across two ownership models.
 	if !allPayloadsHaveHeadroom(payloads, prefixLen) {
-		for _, p := range payloads {
-			if err := c.sendDatagram(streamID, p.Bytes()); err != nil {
-				// The caller still owns every payload on error; it will release the whole batch.
-				return err
-			}
-		}
-		for _, p := range payloads {
-			p.Release()
-		}
-		return nil
+		return sendDatagramsOwnedCopying(streamID, payloads, c.qlogger, c.conn.SendDatagramsOwned)
 	}
 
 	prefixPayloads(payloads, streamID)
@@ -518,6 +509,46 @@ func (c *rawConn) sendDatagramsOwned(streamID quic.StreamID, payloads []OwnedDat
 		clearPrefixes(payloads, prefixLen)
 	}
 	return err
+}
+
+// sendDatagramsOwnedCopying frames payloads that have no headroom into fresh
+// slices and submits the copies as ONE owned batch.
+//
+// Calling SendDatagram in a loop was not an equivalent fallback. A refusal on
+// the third payload meant the first two had already been queued, while the
+// caller was told the batch failed and still owned every buffer. A retry or a
+// capsule fallback at that point duplicated the first two datagrams. Passing
+// copied payloads to SendDatagramsOwned keeps its all-or-nothing admission:
+// on error it releases nothing and the caller retains every buffer unchanged;
+// on acceptance it owns the batch and releases each original payload through
+// the transport's normal lifecycle.
+func sendDatagramsOwnedCopying(
+	streamID quic.StreamID,
+	payloads []OwnedDatagramPayload,
+	qlogger qlogwriter.Recorder,
+	send func([][]byte, []quic.DatagramOwner) error,
+) error {
+	quarterStreamID := uint64(streamID / 4)
+	raw := make([][]byte, len(payloads))
+	owners := make([]quic.DatagramOwner, len(payloads))
+	for i, payload := range payloads {
+		b := payload.Bytes()
+		framed := make([]byte, 0, quicvarint.Len(quarterStreamID)+len(b))
+		framed = quicvarint.Append(framed, quarterStreamID)
+		framed = append(framed, b...)
+		if qlogger != nil {
+			qlogger.RecordEvent(qlog.DatagramCreated{
+				QuarterStreamID: quarterStreamID,
+				Raw: qlog.RawInfo{
+					Length:        len(framed),
+					PayloadLength: len(b),
+				},
+			})
+		}
+		raw[i] = framed
+		owners[i] = payload
+	}
+	return send(raw, owners)
 }
 
 // allPayloadsHaveHeadroom reports whether EVERY payload can take an n-byte prefix.

@@ -2,6 +2,7 @@ package http3
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/sagernet/quic-go"
@@ -391,5 +392,122 @@ func TestClearPrefixesZeroIsNoOp(t *testing.T) {
 	clearPrefixes([]OwnedDatagramPayload{p}, 0)
 	if got := string(p.Bytes()); got != "untouched" {
 		t.Fatalf("a zero-length rollback must not move the payload, got %q", got)
+	}
+}
+
+// TestSendDatagramsOwnedCopyingIsAtomicOnLastPayloadRefusal covers the
+// no-headroom batch path. All three payloads take the copying route, the
+// first two fit, and the third exceeds the transport's datagram limit. The
+// fallback must submit ONE batch (so the transport can reject it without
+// queueing the first two), keep every owner with the caller, and leave the
+// original buffer layout untouched for retry or capsule fallback.
+func TestSendDatagramsOwnedCopyingIsAtomicOnLastPayloadRefusal(t *testing.T) {
+	const streamID = quic.StreamID(4 * 12345) // two-byte quarter-stream-ID prefix
+	first := []byte("first-frame")
+	second := []byte("second-frame")
+	third := make([]byte, 1500) // exceeds the simulated 1400-byte limit once framed
+	originals := [][]byte{first, second, third}
+	payloads := make([]OwnedDatagramPayload, len(originals))
+	for i, original := range originals {
+		payloads[i] = newTestOwningPayload(original, 0)
+	}
+
+	tooLarge := errors.New("simulated datagram too large")
+	const limit = 1400
+	batchCalls, transmitted := 0, 0
+	send := func(raw [][]byte, owners []quic.DatagramOwner) error {
+		batchCalls++
+		if len(raw) != len(originals) || len(owners) != len(originals) {
+			t.Fatalf("fallback produced raw=%d owners=%d, want %d", len(raw), len(owners), len(originals))
+		}
+		for i, framed := range raw {
+			gotQSID, consumed, err := quicvarint.Parse(framed)
+			if err != nil {
+				t.Fatalf("framed payload %d has no valid prefix: %v", i, err)
+			}
+			if gotQSID != uint64(streamID/4) {
+				t.Fatalf("payload %d quarter stream ID=%d, want %d", i, gotQSID, streamID/4)
+			}
+			if string(framed[consumed:]) != string(originals[i]) {
+				t.Fatalf("payload %d copy changed: got %q", i, framed[consumed:])
+			}
+			if len(framed) > limit {
+				return fmt.Errorf("%w: payload %d is %d bytes", tooLarge, i, len(framed))
+			}
+		}
+		// Only a fully admitted batch takes ownership. On the refusal above
+		// nothing has been released, mirroring SendDatagramsOwned.
+		transmitted += len(owners)
+		for _, owner := range owners {
+			owner.Release()
+		}
+		return nil
+	}
+
+	err := sendDatagramsOwnedCopying(streamID, payloads, nil, send)
+	if !errors.Is(err, tooLarge) {
+		t.Fatalf("batch error = %v, want %v", err, tooLarge)
+	}
+	if batchCalls != 1 {
+		t.Fatalf("fallback made %d send calls for one batch, want exactly 1", batchCalls)
+	}
+	if transmitted != 0 {
+		t.Fatalf("a refused batch transmitted %d frames", transmitted)
+	}
+	for i, owner := range payloads {
+		p := owner.(*testOwningPayload)
+		if p.releases != 0 {
+			t.Fatalf("payload %d was released %d times after batch refusal", i, p.releases)
+		}
+		if p.start != 0 || string(p.Bytes()) != string(originals[i]) {
+			t.Fatalf("payload %d changed after batch refusal: start=%d bytes=%q", i, p.start, p.Bytes())
+		}
+	}
+}
+
+// TestSendDatagramsOwnedCopyingTransfersAcceptedBatchOnce checks the other
+// side of admission: accepted copies cause each original owner to release
+// exactly once, while the originals themselves stay at their caller layout.
+func TestSendDatagramsOwnedCopyingTransfersAcceptedBatchOnce(t *testing.T) {
+	const streamID = quic.StreamID(4 * 1000)
+	originals := [][]byte{[]byte("a"), []byte("bb"), []byte("ccc")}
+	payloads := make([]OwnedDatagramPayload, len(originals))
+	for i, original := range originals {
+		payloads[i] = newTestOwningPayload(original, 0)
+	}
+	batchCalls := 0
+	send := func(raw [][]byte, owners []quic.DatagramOwner) error {
+		batchCalls++
+		if len(raw) != len(originals) || len(owners) != len(originals) {
+			t.Fatalf("fallback produced raw=%d owners=%d, want %d", len(raw), len(owners), len(originals))
+		}
+		for i, framed := range raw {
+			gotQSID, consumed, err := quicvarint.Parse(framed)
+			if err != nil || gotQSID != uint64(streamID/4) {
+				t.Fatalf("payload %d prefix=(%d,%v), want %d: %v", i, gotQSID, err, streamID/4, err)
+			}
+			if string(framed[consumed:]) != string(originals[i]) {
+				t.Fatalf("payload %d copy changed: got %q", i, framed[consumed:])
+			}
+		}
+		for _, owner := range owners {
+			owner.Release()
+		}
+		return nil
+	}
+	if err := sendDatagramsOwnedCopying(streamID, payloads, nil, send); err != nil {
+		t.Fatalf("accepted batch returned %v", err)
+	}
+	if batchCalls != 1 {
+		t.Fatalf("fallback made %d send calls, want exactly 1", batchCalls)
+	}
+	for i, owner := range payloads {
+		p := owner.(*testOwningPayload)
+		if p.releases != 1 {
+			t.Fatalf("payload %d releases=%d, want 1", i, p.releases)
+		}
+		if p.start != 0 || string(p.Bytes()) != string(originals[i]) {
+			t.Fatalf("payload %d original changed after copy transfer: start=%d bytes=%q", i, p.start, p.Bytes())
+		}
 	}
 }

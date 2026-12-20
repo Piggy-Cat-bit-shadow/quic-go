@@ -459,19 +459,29 @@ func (s *ReceiveStream) handleStreamFrame(frame *wire.StreamFrame, now monotime.
 
 func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monotime.Time) error {
 	if s.closeForShutdownErr != nil {
+		frame.PutBack()
 		return nil
 	}
 	maxOffset := frame.Offset + frame.DataLen()
 	if err := s.flowController.UpdateHighestReceived(maxOffset, frame.Fin, now); err != nil {
+		frame.PutBack()
 		return err
 	}
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
 	if s.cancelledLocally {
+		// The application cancelled reading, so this frame will never be
+		// queued in the frame sorter. Return the pooled StreamFrame buffer the
+		// parser handed us; otherwise every late STREAM frame on a cancelled
+		// stream loses a pooled MaxPacketBufferSize buffer.
+		frame.PutBack()
 		return nil
 	}
 	if err := s.frameQueue.Push(frame.Data, frame.Offset, frame.PutBack); err != nil {
+		// Push only takes ownership on success. On an error (e.g. too many
+		// gaps) no DoneCb is installed, so return the frame buffer here.
+		frame.PutBack()
 		return err
 	}
 	s.signalRead()

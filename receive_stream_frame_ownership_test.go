@@ -351,3 +351,103 @@ func TestReceiveStreamShutdownReleasesQueuedFrames(t *testing.T) {
 		t.Fatal("queued frameSorter buffers survived shutdown")
 	}
 }
+
+func partiallyReadFINStreamForOwnershipTest(t *testing.T) (*ReceiveStream, *wire.StreamFrame) {
+	t.Helper()
+	stream := newReceiveStreamForFrameOwnershipTest(1 << 20)
+	frame := newPooledStreamFrameForOwnershipTest(800)
+	frame.Fin = true
+	frame.Offset = 0
+	if err := stream.handleStreamFrameImpl(frame, monotime.Now()); err != nil {
+		t.Fatalf("queue FIN frame: %v", err)
+	}
+	stream.mutex.Lock()
+	_, _, n, err := stream.readImpl(make([]byte, 1))
+	stream.mutex.Unlock()
+	if err != nil || n != 1 {
+		t.Fatalf("partial read before cancel/shutdown: n=%d err=%v", n, err)
+	}
+	if !stream.currentFrameIsLast || stream.currentFrame == nil {
+		t.Fatal("the FIN frame is not the current last frame after partial read")
+	}
+	return stream, frame
+}
+
+// TestReceiveStreamCancelOrShutdownAfterPartialFINDoesNotMaskError is the
+// review regression for releaseUnconsumedFramesLocked clearing currentFrame
+// but leaving currentFrameIsLast=true: Read then returned io.EOF before the
+// cancellation/shutdown error check.
+func TestReceiveStreamCancelOrShutdownAfterPartialFINDoesNotMaskError(t *testing.T) {
+	t.Run("CancelRead returns StreamError", func(t *testing.T) {
+		stream, frame := partiallyReadFINStreamForOwnershipTest(t)
+		recorder := observeFramePutBacks(t)
+		stream.mutex.Lock()
+		stream.cancelReadImpl(0)
+		stream.mutex.Unlock()
+		if got := recorder.snapshot(); len(got) != 1 || got[0] != frame {
+			t.Fatalf("CancelRead returned %d frames, want exactly the current FIN frame", len(got))
+		}
+		stream.mutex.Lock()
+		_, _, _, err := stream.readImpl(make([]byte, 16))
+		stream.mutex.Unlock()
+		if err != stream.cancelErr {
+			t.Fatalf("Read after CancelRead returned %v, want StreamError %v", err, stream.cancelErr)
+		}
+		var streamErr *StreamError
+		if !errors.As(err, &streamErr) {
+			t.Fatalf("Read after CancelRead error type = %T, want *StreamError", err)
+		}
+	})
+	t.Run("closeForShutdown returns shutdown error", func(t *testing.T) {
+		stream, frame := partiallyReadFINStreamForOwnershipTest(t)
+		recorder := observeFramePutBacks(t)
+		shutdownErr := errors.New("shutdown after partial FIN")
+		stream.closeForShutdown(shutdownErr)
+		if got := recorder.snapshot(); len(got) != 1 || got[0] != frame {
+			t.Fatalf("shutdown returned %d frames, want exactly the current FIN frame", len(got))
+		}
+		stream.mutex.Lock()
+		_, _, _, err := stream.readImpl(make([]byte, 16))
+		stream.mutex.Unlock()
+		if err != shutdownErr {
+			t.Fatalf("Read after closeForShutdown returned %v, want %v", err, shutdownErr)
+		}
+	})
+}
+
+// TestRepeatedResetStreamAtLoweringReliableSizeReleasesQueuedFrames is the
+// review regression for a duplicate RESET_STREAM_AT that lowers reliableSize
+// after cancelledRemotely was already set. The repeated frame must re-evaluate
+// effective cancellation, release queued frames and signal readers on the
+// early-return path.
+func TestRepeatedResetStreamAtLoweringReliableSizeReleasesQueuedFrames(t *testing.T) {
+	now := monotime.Now()
+	stream := newReceiveStreamForFrameOwnershipTest(1 << 20)
+	frames := queuePooledFramesForOwnershipTest(t, stream, 0, 1000)
+	recorder := observeFramePutBacks(t)
+	if err := stream.handleResetStreamFrame(&wire.ResetStreamFrame{
+		StreamID: 0, ErrorCode: 0, FinalSize: 2800, ReliableSize: 800,
+	}, now); err != nil {
+		t.Fatalf("first RESET_STREAM_AT: %v", err)
+	}
+	if got := recorder.snapshot(); len(got) != 0 {
+		t.Fatalf("first RESET_STREAM_AT released %d queued frames before the reliable prefix was read", len(got))
+	}
+	if err := stream.handleResetStreamFrame(&wire.ResetStreamFrame{
+		StreamID: 0, ErrorCode: 0, FinalSize: 2800, ReliableSize: 0,
+	}, now); err != nil {
+		t.Fatalf("lowering RESET_STREAM_AT: %v", err)
+	}
+	got := recorder.snapshot()
+	if len(got) != len(frames) {
+		t.Fatalf("lowering RESET_STREAM_AT released %d queued frames, want %d", len(got), len(frames))
+	}
+	for i := range frames {
+		if countReturnedFrame(got, frames[i]) != 1 {
+			t.Fatalf("frame %d was not returned exactly once after lowering reliable size", i)
+		}
+	}
+	if stream.frameQueue.HasMoreData() {
+		t.Fatal("queued frameSorter buffers survived the lowered reliable size")
+	}
+}

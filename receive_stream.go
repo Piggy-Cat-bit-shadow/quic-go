@@ -531,6 +531,14 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 	}
 	// ignore duplicate RESET_STREAM frames for this stream (after checking their final offset)
 	if s.cancelledRemotely {
+		// A repeated RESET_STREAM_AT may lower the reliable size (even to 0)
+		// after we already marked the stream remotely cancelled. Re-evaluate
+		// effective cancellation so queued frames are released and blocked
+		// readers wake up.
+		if s.isRemoteCancellationEffective() {
+			s.releaseUnconsumedFramesLocked()
+			s.signalRead()
+		}
 		return nil
 	}
 
@@ -613,6 +621,7 @@ func (s *ReceiveStream) releaseUnconsumedFramesLocked() {
 		done()
 	}
 	s.currentFrame = nil
+	s.currentFrameIsLast = false
 	s.frameQueue.ReleaseAll()
 }
 

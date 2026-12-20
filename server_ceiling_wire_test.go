@@ -168,9 +168,22 @@ func runServerCeilingWireTest(t *testing.T, viaCallback bool) {
 	if len(before) == 0 {
 		t.Fatal("the server wrote no datagram before the handshake completed")
 	}
-	if before[0] < 1200 || before[0] > serverCeilingTestCeiling {
-		t.Fatalf("first server datagram is %d bytes, want 1200..%d (all: %v)",
-			before[0], serverCeilingTestCeiling, before)
+	// The first write is usually the padded Initial/Handshake flight, but a tiny
+	// ACK can be written ahead of it depending on scheduling. Check every
+	// pre-handshake datagram against the ceiling, and require that the padded
+	// Initial flight was actually observed rather than assuming it was index 0.
+	sawPaddedInitial := false
+	for _, size := range before {
+		if size > serverCeilingTestCeiling {
+			t.Fatalf("server emitted a %d-byte datagram during the handshake; ceiling is %d (all: %v)",
+				size, serverCeilingTestCeiling, before)
+		}
+		if size >= 1200 {
+			sawPaddedInitial = true
+		}
+	}
+	if !sawPaddedInitial {
+		t.Fatalf("no pre-handshake server datagram was padded to at least 1200 bytes (all: %v)", before)
 	}
 
 	// Send a burst that is much larger than one full-size packet, so the server
@@ -245,7 +258,7 @@ func runServerCeilingWireTest(t *testing.T, viaCallback bool) {
 		t.Fatalf("server big-payload datagrams max=%d full=%d, want max=%d and at least 2 full-size packets (tail=%v all=%v)",
 			maxSize, fullSize, serverCeilingTestCeiling, tail, all)
 	}
-	t.Logf("%s: first datagram=%d bytes; post-handshake datagrams=%v; full-size=%d",
+	t.Logf("%s: pre-handshake datagrams=%v; post-handshake datagrams=%v; full-size=%d",
 		map[bool]string{false: "listener config", true: "GetConfigForClient config"}[viaCallback],
-		before[0], tail, fullSize)
+		before, tail, fullSize)
 }

@@ -304,6 +304,7 @@ type f03LossyPacketConn struct {
 	delayed      atomic.Bool
 	droppedCount atomic.Int32
 	delayedCount atomic.Int32
+	delayedDone  chan struct{}
 }
 
 func (c *f03LossyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -318,6 +319,7 @@ func (c *f03LossyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			go func() {
 				time.Sleep(30 * time.Millisecond)
 				_, _ = c.PacketConn.WriteTo(held, addr)
+				close(c.delayedDone)
 			}()
 			return len(p), nil
 		}
@@ -340,7 +342,7 @@ func TestInjectedCongestionControllerLossAndReorderingFeedback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lossy := &f03LossyPacketConn{PacketConn: clientUDP}
+	lossy := &f03LossyPacketConn{PacketConn: clientUDP, delayedDone: make(chan struct{})}
 	clientTransport := &quic.Transport{Conn: lossy}
 	t.Cleanup(func() {
 		_ = clientTransport.Close()
@@ -401,6 +403,14 @@ func TestInjectedCongestionControllerLossAndReorderingFeedback(t *testing.T) {
 	if !lossy.dropped.Load() || !lossy.delayed.Load() {
 		t.Fatalf("fault injector did not hit both controls: dropped=%v delayed=%v",
 			lossy.dropped.Load(), lossy.delayed.Load())
+	}
+	// Let the delayed datagram actually reach the live connection (after
+	// higher-numbered packets), so the scenario is reordering and not merely
+	// a second loss.
+	select {
+	case <-lossy.delayedDone:
+	case <-ctx.Done():
+		t.Fatalf("delayed datagram was never forwarded: %v", context.Cause(ctx))
 	}
 
 	deadline := time.Now().Add(10 * time.Second)

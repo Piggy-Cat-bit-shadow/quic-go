@@ -171,6 +171,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 	}
 	if s.cancelledLocally || s.isRemoteCancellationEffective() {
 		s.errorRead = true
+		s.releaseUnconsumedFramesLocked()
 		return false, false, 0, s.cancelErr
 	}
 	if s.closeForShutdownErr != nil {
@@ -194,6 +195,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			}
 			if s.cancelledLocally || s.isRemoteCancellationEffective() {
 				s.errorRead = true
+				s.releaseUnconsumedFramesLocked()
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
 			}
 
@@ -257,7 +259,9 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
 			s.currentFrame = nil
 			if s.currentFrameDone != nil {
-				s.currentFrameDone()
+				done := s.currentFrameDone
+				s.currentFrameDone = nil
+				done()
 			}
 			s.errorRead = true
 			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, io.EOF
@@ -265,6 +269,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 	}
 	if s.isRemoteCancellationEffective() {
 		s.errorRead = true
+		s.releaseUnconsumedFramesLocked()
 		return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
 	}
 	return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, nil
@@ -304,6 +309,7 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if s.cancelledLocally || s.isRemoteCancellationEffective() {
+			s.releaseUnconsumedFramesLocked()
 			return 0, s.cancelErr
 		}
 		if s.closeForShutdownErr != nil {
@@ -395,7 +401,9 @@ func (s *ReceiveStream) dequeueNextFrame() {
 	var offset protocol.ByteCount
 	// We're done with the last frame. Release the buffer.
 	if s.currentFrameDone != nil {
-		s.currentFrameDone()
+		done := s.currentFrameDone
+		s.currentFrameDone = nil
+		done()
 	}
 	offset, s.currentFrame, s.currentFrameDone = s.frameQueue.Pop()
 	s.currentFrameIsLast = offset+protocol.ByteCount(len(s.currentFrame)) >= s.finalOffset && !s.cancelledRemotely
@@ -429,6 +437,7 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	s.cancelledLocally = true
+	s.releaseUnconsumedFramesLocked()
 	if s.errorRead || s.cancelledRemotely {
 		// Read or Peek might be waiting for data up to the reliable size
 		s.signalRead()
@@ -470,11 +479,10 @@ func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monot
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
-	if s.cancelledLocally {
-		// The application cancelled reading, so this frame will never be
-		// queued in the frame sorter. Return the pooled StreamFrame buffer the
-		// parser handed us; otherwise every late STREAM frame on a cancelled
-		// stream loses a pooled MaxPacketBufferSize buffer.
+	if s.cancelledLocally || (s.cancelledRemotely && s.isRemoteCancellationEffective()) {
+		// The application cancelled reading, or a remote reset is already
+		// effective, so this frame will never be queued in the frame sorter.
+		// Return the pooled StreamFrame buffer the parser handed us.
 		frame.PutBack()
 		return nil
 	}
@@ -533,6 +541,9 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 	s.cancelledRemotely = true
 	s.cancelErr = &StreamError{StreamID: s.streamID, ErrorCode: frame.ErrorCode, Remote: true}
 	s.signalRead()
+	if s.isRemoteCancellationEffective() {
+		s.releaseUnconsumedFramesLocked()
+	}
 	return nil
 }
 
@@ -586,8 +597,23 @@ func (s *ReceiveStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.closeForShutdownErr = err
 	s.receiveFinalSizeCallback = nil
+	s.releaseUnconsumedFramesLocked()
 	s.mutex.Unlock()
 	s.signalRead()
+}
+
+// releaseUnconsumedFramesLocked returns all data buffers that can no longer be
+// read: the current popped frame and all frames still waiting in the sorter.
+// The caller must hold s.mutex. It is called on local cancel, shutdown, and
+// once a remote RESET has made the reliable prefix fully read.
+func (s *ReceiveStream) releaseUnconsumedFramesLocked() {
+	if s.currentFrameDone != nil {
+		done := s.currentFrameDone
+		s.currentFrameDone = nil
+		done()
+	}
+	s.currentFrame = nil
+	s.frameQueue.ReleaseAll()
 }
 
 // signalRead performs a non-blocking send on the readChan

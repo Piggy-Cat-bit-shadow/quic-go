@@ -342,6 +342,20 @@ func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0
 }
 
+// ReleaseAll returns every queued frame buffer through its DoneCb and resets
+// the sorter. It is used when a receive stream is cancelled/reset and the
+// queued data has become unreadable, so the buffers must not wait for GC.
+func (s *frameSorter) ReleaseAll() {
+	for _, entry := range s.queue {
+		if entry.DoneCb != nil {
+			entry.DoneCb()
+		}
+	}
+	clear(s.queue)
+	s.gaps = [][]byteInterval{{{Start: s.readPos, End: protocol.MaxByteCount}}}
+	s.numGaps = 1
+}
+
 var errTooLittleData = errors.New("too little data")
 
 // Peek copies len(p) consecutive bytes starting at offset into p, without removing them.

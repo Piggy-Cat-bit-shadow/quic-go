@@ -30,6 +30,12 @@ func (r *framePutBackRecorder) snapshot() []*wire.StreamFrame {
 	return append([]*wire.StreamFrame(nil), r.frames...)
 }
 
+func (r *framePutBackRecorder) reset() {
+	r.mu.Lock()
+	r.frames = nil
+	r.mu.Unlock()
+}
+
 func observeFramePutBacks(t *testing.T) *framePutBackRecorder {
 	t.Helper()
 	recorder := &framePutBackRecorder{}
@@ -215,4 +221,133 @@ func TestReceiveStreamGapLimitReturnsPooledFrameOnce(t *testing.T) {
 	a.PutBack()
 	b.PutBack()
 	probe.PutBack()
+}
+
+func queuePooledFramesForOwnershipTest(t *testing.T, stream *ReceiveStream, offsets ...int) []*wire.StreamFrame {
+	t.Helper()
+	frames := make([]*wire.StreamFrame, len(offsets))
+	now := monotime.Now()
+	for i, offset := range offsets {
+		frame := newPooledStreamFrameForOwnershipTest(800) // keeps its pooled 1452-byte buffer
+		frame.Offset = protocol.ByteCount(offset)
+		frames[i] = frame
+		if err := stream.handleStreamFrameImpl(frame, now); err != nil {
+			t.Fatalf("queue frame at offset %d: %v", offset, err)
+		}
+	}
+	return frames
+}
+
+func TestReceiveStreamCancelReadReleasesQueuedAndCurrentFrames(t *testing.T) {
+	stream := newReceiveStreamForFrameOwnershipTest(1 << 20)
+	frames := queuePooledFramesForOwnershipTest(t, stream, 100, 1000, 2000)
+	recorder := observeFramePutBacks(t)
+	if len(recorder.snapshot()) != 0 {
+		t.Fatal("queued out-of-order frames were released before cancellation")
+	}
+	if !stream.frameQueue.HasMoreData() {
+		t.Fatal("out-of-order frames were not queued in the sorter")
+	}
+	currentDone := 0
+	stream.currentFrameDone = func() { currentDone++ }
+
+	stream.mutex.Lock()
+	stream.cancelReadImpl(0)
+	stream.mutex.Unlock()
+	if got := recorder.snapshot(); len(got) != len(frames) {
+		t.Fatalf("CancelRead released %d queued frames, want %d", len(got), len(frames))
+	}
+	if currentDone != 1 {
+		t.Fatalf("CancelRead released the current frame %d times, want 1", currentDone)
+	}
+	if stream.frameQueue.HasMoreData() || len(stream.frameQueue.queue) != 0 {
+		t.Fatal("queued frameSorter buffers survived CancelRead")
+	}
+
+	// Repeated cancel and a late STREAM frame must not return buffers twice.
+	stream.mutex.Lock()
+	stream.cancelReadImpl(0)
+	stream.mutex.Unlock()
+	late := newPooledStreamFrameForOwnershipTest(800)
+	late.Offset = 3000
+	if err := stream.handleStreamFrameImpl(late, monotime.Now()); err != nil {
+		t.Fatalf("late frame after CancelRead: %v", err)
+	}
+	if got := recorder.snapshot(); len(got) != len(frames)+1 || got[len(frames)] != late {
+		t.Fatalf("late frame PutBack count=%d, want one new return for the late frame", len(got))
+	}
+}
+
+func TestReceiveStreamResetReleasesQueuedFramesAndDropsLateFrames(t *testing.T) {
+	now := monotime.Now()
+	stream := newReceiveStreamForFrameOwnershipTest(1 << 20)
+	frames := queuePooledFramesForOwnershipTest(t, stream, 100, 1000, 2000)
+	recorder := observeFramePutBacks(t)
+	if len(recorder.snapshot()) != 0 {
+		t.Fatal("queued frames were released before RESET_STREAM")
+	}
+	if err := stream.handleResetStreamFrame(&wire.ResetStreamFrame{
+		StreamID: 0, ErrorCode: 0, FinalSize: 3000, ReliableSize: 0,
+	}, now); err != nil {
+		t.Fatalf("RESET_STREAM: %v", err)
+	}
+	if got := recorder.snapshot(); len(got) != len(frames) {
+		t.Fatalf("RESET_STREAM released %d queued frames, want %d", len(got), len(frames))
+	}
+	if stream.frameQueue.HasMoreData() {
+		t.Fatal("queued frameSorter buffers survived RESET_STREAM")
+	}
+	late := newPooledStreamFrameForOwnershipTest(800)
+	late.Offset = 0
+	if err := stream.handleStreamFrameImpl(late, now); err != nil {
+		t.Fatalf("late frame after RESET_STREAM: %v", err)
+	}
+	if got := recorder.snapshot(); len(got) != len(frames)+1 || got[len(frames)] != late {
+		t.Fatalf("late frame after RESET_STREAM was not returned exactly once")
+	}
+	if stream.frameQueue.HasMoreData() {
+		t.Fatal("late frame was queued after an effective RESET_STREAM")
+	}
+}
+
+func TestReceiveStreamReliableResetReleasesCurrentFrameOnceAfterRead(t *testing.T) {
+	now := monotime.Now()
+	stream := newReceiveStreamForFrameOwnershipTest(1 << 20)
+	frame := newPooledStreamFrameForOwnershipTest(800)
+	frame.Offset = 0
+	recorder := observeFramePutBacks(t)
+	if err := stream.handleStreamFrameImpl(frame, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.handleResetStreamFrame(&wire.ResetStreamFrame{
+		StreamID: 0, ErrorCode: 0, FinalSize: 800, ReliableSize: 800,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorder.snapshot()) != 0 {
+		t.Fatal("reliable RESET_STREAM_AT prefix was released before being read")
+	}
+	stream.mutex.Lock()
+	_, _, n, err := stream.readImpl(make([]byte, 800))
+	stream.mutex.Unlock()
+	if n != 800 || err != stream.cancelErr {
+		t.Fatalf("reading reliable prefix returned n=%d err=%v, want n=800 and cancelErr=%v", n, err, stream.cancelErr)
+	}
+	got := recorder.snapshot()
+	if len(got) != 1 || got[0] != frame {
+		t.Fatalf("reliable prefix current frame was returned %d times, want exactly once", len(got))
+	}
+}
+
+func TestReceiveStreamShutdownReleasesQueuedFrames(t *testing.T) {
+	stream := newReceiveStreamForFrameOwnershipTest(1 << 20)
+	frames := queuePooledFramesForOwnershipTest(t, stream, 100, 1000, 2000)
+	recorder := observeFramePutBacks(t)
+	stream.closeForShutdown(errors.New("shutdown"))
+	if got := recorder.snapshot(); len(got) != len(frames) {
+		t.Fatalf("shutdown released %d queued frames, want %d", len(got), len(frames))
+	}
+	if stream.frameQueue.HasMoreData() {
+		t.Fatal("queued frameSorter buffers survived shutdown")
+	}
 }

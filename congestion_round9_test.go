@@ -348,7 +348,12 @@ func TestInjectedCongestionControllerLossAndReorderingFeedback(t *testing.T) {
 		_ = clientTransport.Close()
 		_ = clientUDP.Close()
 	})
-	clientConn, err := clientTransport.Dial(ctx, listener.Addr(), testTLSConfig(certificate, false), &quic.Config{})
+	clientConn, err := clientTransport.Dial(ctx, listener.Addr(), testTLSConfig(certificate, false), &quic.Config{
+		// DPLPMTUD probe packets are deliberately not reported to congestion
+		// controllers on loss, so they are not part of this fixture's pending
+		// send-buffer settlement.
+		DisablePathMTUDiscovery: true,
+	})
 	if err != nil {
 		t.Fatalf("dial lossy client: %v", err)
 	}
@@ -424,8 +429,9 @@ func TestInjectedCongestionControllerLossAndReorderingFeedback(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			recorder.mu.Lock()
-			t.Fatalf("loss/reorder feedback did not settle: pending=%d pendingBytes=%d exLost=%d exAcked=%d",
-				len(recorder.pending), recorder.pendingBytes, len(recorder.exLost), len(recorder.exAcked))
+			t.Fatalf("loss/reorder feedback did not settle: sent=%d pending=%v pendingBytes=%d exLost=%v exAcked=%d unexpected=%v invalid=%v",
+				len(recorder.sentOrder), recorder.pending, recorder.pendingBytes,
+				recorder.exLost, len(recorder.exAcked), recorder.unexpectedSettlement, recorder.invalidFeedback)
 			recorder.mu.Unlock()
 		}
 		time.Sleep(5 * time.Millisecond)

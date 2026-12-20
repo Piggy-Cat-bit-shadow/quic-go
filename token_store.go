@@ -58,6 +58,7 @@ var _ TokenStore = &lruTokenStore{}
 // NewLRUTokenStore creates a new LRU cache for tokens received by the client.
 // maxOrigins specifies how many origins this cache is saving tokens for.
 // tokensPerOrigin specifies the maximum number of tokens per origin.
+// Non-positive limits disable the cache.
 func NewLRUTokenStore(maxOrigins, tokensPerOrigin int) TokenStore {
 	return &lruTokenStore{
 		m:                make(map[string]*list.Element[*lruTokenStoreEntry]),
@@ -71,6 +72,9 @@ func (s *lruTokenStore) Put(key string, token *ClientToken) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	if s.capacity <= 0 || s.singleOriginSize <= 0 {
+		return
+	}
 	if el, ok := s.m[key]; ok {
 		entry := el.Value
 		entry.cache.Add(token)

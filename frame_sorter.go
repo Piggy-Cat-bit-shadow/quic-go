@@ -172,6 +172,10 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		s.replaceGaps(startPos, endPos, remaining)
 	}
 
+	if s.numGaps > maxStreamFrameSorterGaps {
+		return errors.New("too many gaps in received data")
+	}
+
 	if (wasCut && len(data) < protocol.MinStreamFrameBufferSize) || overProvisionedFrameBuffer(data) {
 		newData := make([]byte, len(data))
 		copy(newData, data)
@@ -180,10 +184,6 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 			doneCb()
 			doneCb = nil
 		}
-	}
-
-	if s.numGaps > maxStreamFrameSorterGaps {
-		return errors.New("too many gaps in received data")
 	}
 
 	s.queue[start] = frameSorterEntry{Data: data, DoneCb: doneCb}

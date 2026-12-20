@@ -21,12 +21,14 @@ func TestParseStreamFrameReturnsPooledBufferOnMalformedFrame(t *testing.T) {
 		b = quicvarint.Append(b, 1)
 		b = quicvarint.Append(b, uint64(protocol.MaxPacketBufferSize+1))
 		b = append(b, make([]byte, protocol.MaxPacketBufferSize+1)...)
-		before := StreamFramePutBackCount()
+		var returned []*StreamFrame
+		previous := SetStreamFramePutBackHook(func(f *StreamFrame) { returned = append(returned, f) })
+		defer SetStreamFramePutBackHook(previous)
 		if frame, _, err := ParseStreamFrame(b, frameTypeStreamWithLength, protocol.Version1); err == nil || frame != nil {
 			t.Fatalf("oversized STREAM frame parsed: frame=%v err=%v", frame, err)
 		}
-		if got := StreamFramePutBackCount(); got != before+1 {
-			t.Fatalf("malformed oversized STREAM frame leaked a pooled buffer: %d -> %d", before, got)
+		if len(returned) != 1 {
+			t.Fatalf("malformed oversized STREAM frame returned %d buffers, want 1", len(returned))
 		}
 	})
 	t.Run("offset overflow", func(t *testing.T) {
@@ -36,12 +38,14 @@ func TestParseStreamFrameReturnsPooledBufferOnMalformedFrame(t *testing.T) {
 		b = quicvarint.Append(b, uint64(protocol.MaxByteCount))
 		b = quicvarint.Append(b, protocol.MinStreamFrameBufferSize)
 		b = append(b, make([]byte, protocol.MinStreamFrameBufferSize)...)
-		before := StreamFramePutBackCount()
+		var returned []*StreamFrame
+		previous := SetStreamFramePutBackHook(func(f *StreamFrame) { returned = append(returned, f) })
+		defer SetStreamFramePutBackHook(previous)
 		if frame, _, err := ParseStreamFrame(b, typ, protocol.Version1); err == nil || frame != nil {
 			t.Fatalf("overflowing STREAM frame parsed: frame=%v err=%v", frame, err)
 		}
-		if got := StreamFramePutBackCount(); got != before+1 {
-			t.Fatalf("overflowing STREAM frame leaked a pooled buffer: %d -> %d", before, got)
+		if len(returned) != 1 {
+			t.Fatalf("overflowing STREAM frame returned %d buffers, want 1", len(returned))
 		}
 	})
 }

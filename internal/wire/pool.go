@@ -8,7 +8,7 @@ import (
 )
 
 var pool sync.Pool
-var streamFramePutBacks atomic.Uint64
+var streamFramePutBackHook atomic.Pointer[func(*StreamFrame)]
 
 func init() {
 	pool.New = func() any {
@@ -32,12 +32,23 @@ func putStreamFrame(f *StreamFrame) {
 		panic("wire.PutStreamFrame called with packet of wrong size!")
 	}
 	pool.Put(f)
-	streamFramePutBacks.Add(1)
+	if hook := streamFramePutBackHook.Load(); hook != nil {
+		(*hook)(f)
+	}
 }
 
-// StreamFramePutBackCount reports how many pooled STREAM frame buffers have
-// been returned. It exists for internal ownership tests that need a
-// deterministic observation of the release point.
-func StreamFramePutBackCount() uint64 {
-	return streamFramePutBacks.Load()
+// SetStreamFramePutBackHook installs an observer for pooled STREAM frame
+// buffer returns and returns the previous observer. It exists only for
+// internal ownership tests; production leaves the hook nil, so the hot path is
+// a single read-mostly load and branch (no shared counter update).
+func SetStreamFramePutBackHook(hook func(*StreamFrame)) func(*StreamFrame) {
+	previous := streamFramePutBackHook.Swap(nil)
+	if hook != nil {
+		h := hook
+		streamFramePutBackHook.Store(&h)
+	}
+	if previous == nil {
+		return nil
+	}
+	return *previous
 }

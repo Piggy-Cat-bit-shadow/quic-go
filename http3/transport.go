@@ -248,7 +248,7 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	}
 
 	if cl.dialErr != nil {
-		t.removeClient(hostname)
+		t.removeClient(hostname, cl)
 		return nil, cl.dialErr
 	}
 	traceGotConn(trace, cl.conn, isReused)
@@ -264,7 +264,7 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		}
 
-		t.removeClient(hostname)
+		t.removeClient(hostname, cl)
 		req, err = canRetryRequest(err, req)
 		if err != nil {
 			return nil, err
@@ -437,10 +437,18 @@ func (t *Transport) resolveUDPAddr(ctx context.Context, network, addr string) (*
 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
-func (t *Transport) removeClient(hostname string) {
+// removeClient drops hostname's pool entry, but only if it is still cl. A request that
+// obtained cl before its dial failed reaches this after waking up; meanwhile another
+// request may already have evicted cl and started a replacement dial for the same host.
+// Deleting by hostname alone in that case evicts the healthy replacement from the pool:
+// its connection is then invisible to Close and CloseIdleConnections and leaks.
+func (t *Transport) removeClient(hostname string, cl *roundTripperWithCount) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	if t.clients == nil {
+		return
+	}
+	if t.clients[hostname] != cl {
 		return
 	}
 	delete(t.clients, hostname)

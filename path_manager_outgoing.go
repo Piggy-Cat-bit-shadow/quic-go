@@ -33,12 +33,19 @@ type Path struct {
 	initialRTT  time.Duration
 
 	enablePath func(pathID)
+	closed     atomic.Bool
 	validated  atomic.Bool
 	abandon    chan struct{}
 }
 
 func (p *Path) Probe(ctx context.Context) error {
+	if p.closed.Load() {
+		return ErrPathClosed
+	}
 	path := p.pathManager.addPath(p, p.enablePath)
+	if path == nil {
+		return ErrPathClosed
+	}
 
 	p.pathManager.enqueueProbe(p)
 	nextProbeDur := p.initialRTT
@@ -93,13 +100,12 @@ func (p *Path) Switch() error {
 // It is not possible to close the path that’s currently active.
 // After closing, the path cannot be successfully probed again with [Path.Probe].
 func (p *Path) Close() error {
-	select {
-	case <-p.abandon:
+	if p.closed.Swap(true) {
 		return nil
-	default:
 	}
 
 	if err := p.pathManager.removePath(p.id); err != nil {
+		p.closed.Store(false)
 		return err
 	}
 	close(p.abandon)
@@ -159,6 +165,10 @@ func newPathManagerOutgoing(
 func (pm *pathManagerOutgoing) addPath(p *Path, enablePath func(pathID)) *pathOutgoing {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
+
+	if p.closed.Load() {
+		return nil
+	}
 
 	// path might already exist, and just being re-probed
 	if existingPath, ok := pm.paths[p.id]; ok {

@@ -133,10 +133,16 @@ func TestLoopbackResetAfterFINDequeuedReturnsRemoteError(t *testing.T) {
 
 	rest := make([]byte, 4096)
 	n, err := serverStream.Read(rest)
-	if n != 799 {
-		t.Fatalf("Read after late RESET_STREAM_AT: n=%d, want 799", n)
+	// The sender may coalesce both writes into one 800-byte FIN frame (after
+	// reading one byte, 799 remain) or send 500 + 300-byte frames (only the
+	// first 500-byte frame is current; 499 remain). In both cases the late
+	// RESET_STREAM_AT makes the current frame non-final and the reliable
+	// boundary effective in the same Read.
+	t.Logf("Read after late RESET_STREAM_AT: n=%d err=%v (%T)", n, err, err)
+	if n != 499 && n != 799 {
+		t.Fatalf("Read after late RESET_STREAM_AT: n=%d, want 499 or 799", n)
 	}
-	if !bytes.Equal(rest[:n], payload[1:]) {
+	if !bytes.Equal(rest[:n], payload[1:1+n]) {
 		t.Fatal("Read after late RESET_STREAM_AT returned different payload")
 	}
 	if err == io.EOF {

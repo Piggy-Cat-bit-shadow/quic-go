@@ -25,10 +25,14 @@ type ReceiveStream struct {
 	finalOffset              protocol.ByteCount
 	receiveFinalSizeCallback func(int64)
 
-	currentFrame       []byte
-	currentFrameDone   func()
-	readPosInFrame     int
-	currentFrameIsLast bool // is the currentFrame the last frame on this stream
+	currentFrame     []byte
+	currentFrameDone func()
+	readPosInFrame   int
+	// currentFrameIsLast is cached by dequeueNextFrame: the currentFrame ends
+	// at the stream's final offset. A RESET_STREAM_AT arriving afterwards turns
+	// that clean FIN ending into an abrupt reset; currentFrameIsFinal reports
+	// the cached flag together with that remote cancellation state.
+	currentFrameIsLast bool
 
 	queuedStopSending   bool
 	queuedMaxStreamData bool
@@ -214,7 +218,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, errDeadline
 			}
 
-			if s.currentFrame != nil || s.currentFrameIsLast {
+			if s.currentFrame != nil || s.currentFrameIsFinal() {
 				break
 			}
 
@@ -264,9 +268,17 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 
 		if s.isRemoteCancellationEffective() {
 			s.flowController.Abandon()
+			// The reliable prefix has been delivered. RESET_STREAM_AT is an
+			// abrupt termination even if a FIN frame was received (and its
+			// frame was already dequeued) before the reset, so report the
+			// reset error in this Read instead of continuing to a FIN check
+			// or returning a nil error for the same call.
+			s.errorRead = true
+			s.releaseUnconsumedFramesLocked()
+			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancellationErrorLocked()
 		}
 
-		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
+		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsFinal() {
 			s.currentFrame = nil
 			if s.currentFrameDone != nil {
 				done := s.currentFrameDone
@@ -301,6 +313,16 @@ func (s *ReceiveStream) cancellationErrorLocked() error {
 // and all reliable data has been read.
 func (s *ReceiveStream) isRemoteCancellationEffective() bool {
 	return s.cancelledRemotely && s.readPos >= s.reliableSize
+}
+
+// currentFrameIsFinal reports whether the current frame can end the stream
+// with a clean FIN. currentFrameIsLast is only a snapshot taken when the frame
+// was dequeued: a RESET_STREAM_AT received afterwards (possibly after FIN) is
+// an abrupt termination and must never be reported as io.EOF. Callers that
+// decide between EOF and the cancellation error must use this helper instead
+// of the cached flag.
+func (s *ReceiveStream) currentFrameIsFinal() bool {
+	return s.currentFrameIsLast && !s.cancelledRemotely
 }
 
 // Peek fills b with stream data, without consuming the stream data.
@@ -352,51 +374,58 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 
 		if s.currentFrame != nil && s.readPosInFrame < len(s.currentFrame) {
 			availableInCurrentFrame := len(s.currentFrame) - s.readPosInFrame
-
-			if availableInCurrentFrame >= len(b) {
-				copy(b, s.currentFrame[s.readPosInFrame:])
-				return len(b), nil
-			}
-
 			offset := s.readPos + protocol.ByteCount(availableInCurrentFrame)
-			// First peek, then copy.
-			// This avoids copying data if there's not enough data in the queue.
-			if err := s.frameQueue.Peek(offset, b[availableInCurrentFrame:]); err == nil {
-				copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
-				return len(b), nil
-			}
 
-			if s.currentFrameIsLast {
-				copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
-				return availableInCurrentFrame, io.EOF
-			}
-
-			// If the stream was remotely cancelled and the request extends beyond the reliable size,
-			// return the data available with the cancel error (once it's all received).
+			// If the stream was remotely cancelled and the request extends beyond
+			// the reliable size, return the data available with the cancel error
+			// (once it's all received). This check has to come before the fast
+			// "len(b) bytes are available" returns below: a RESET_STREAM_AT may
+			// arrive after a FIN frame was dequeued and currentFrameIsLast was
+			// cached, and must not be mistaken for a clean EOF or a nil result.
 			if s.cancelledRemotely && s.readPos+protocol.ByteCount(len(b)) > s.reliableSize {
 				total := int(s.reliableSize - s.readPos)
-				needed := total - availableInCurrentFrame
-				// only return once all available data is contiguous
-				if needed <= 0 || s.frameQueue.Peek(offset, b[availableInCurrentFrame:total]) == nil {
-					copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
-					return total, s.cancelErr
+				if total <= availableInCurrentFrame {
+					copy(b[:total], s.currentFrame[s.readPosInFrame:s.readPosInFrame+total])
+					return total, s.cancellationErrorLocked()
 				}
-			}
-
-			// If the request extends beyond the stream's final offset,
-			// return the data available with EOF (once it's all received).
-			if s.readPos+protocol.ByteCount(len(b)) > s.finalOffset {
-				total := int(s.finalOffset - s.readPos)
-				needed := total - availableInCurrentFrame
-				// only return once all available data is contiguous
-				if needed <= 0 || s.frameQueue.Peek(offset, b[availableInCurrentFrame:total]) == nil {
+				// only return once all remaining reliable data is contiguous
+				if s.frameQueue.Peek(offset, b[availableInCurrentFrame:total]) == nil {
 					copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
-					return total, io.EOF
+					return total, s.cancellationErrorLocked()
+				}
+			} else {
+				if availableInCurrentFrame >= len(b) {
+					copy(b, s.currentFrame[s.readPosInFrame:])
+					return len(b), nil
+				}
+
+				// First peek, then copy.
+				// This avoids copying data if there's not enough data in the queue.
+				if err := s.frameQueue.Peek(offset, b[availableInCurrentFrame:]); err == nil {
+					copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
+					return len(b), nil
+				}
+
+				if s.currentFrameIsFinal() {
+					copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
+					return availableInCurrentFrame, io.EOF
+				}
+
+				// If the request extends beyond the stream's final offset,
+				// return the data available with EOF (once it's all received).
+				if !s.cancelledRemotely && s.readPos+protocol.ByteCount(len(b)) > s.finalOffset {
+					total := int(s.finalOffset - s.readPos)
+					needed := total - availableInCurrentFrame
+					// only return once all available data is contiguous
+					if needed <= 0 || s.frameQueue.Peek(offset, b[availableInCurrentFrame:total]) == nil {
+						copy(b[:availableInCurrentFrame], s.currentFrame[s.readPosInFrame:])
+						return total, io.EOF
+					}
 				}
 			}
 		}
 
-		if s.currentFrameIsLast || s.readPos >= s.finalOffset {
+		if !s.cancelledRemotely && (s.currentFrameIsLast || s.readPos >= s.finalOffset) {
 			return 0, io.EOF
 		}
 
@@ -579,6 +608,10 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 		return nil
 	}
 	s.cancelledRemotely = true
+	// A FIN frame may already have been dequeued and cached as the clean end of
+	// the stream. RESET_STREAM_AT is an abrupt termination even when it arrives
+	// after that FIN, so the cached EOF decision is no longer valid.
+	s.currentFrameIsLast = false
 	s.cancelErr = &StreamError{StreamID: s.streamID, ErrorCode: frame.ErrorCode, Remote: true}
 	s.signalRead()
 	if s.isRemoteCancellationEffective() {

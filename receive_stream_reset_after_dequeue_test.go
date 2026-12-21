@@ -454,7 +454,8 @@ func TestReceiveStreamResetAfterFINDequeueWaitsForReliablePrefixGap(t *testing.T
 	}
 	missing.Fin = false
 	missing.DataLenPresent = true
-	if err := stream.handleStreamFrameImpl(missing, now); err != nil {
+	// Use the locked wrapper: Peek is running on another goroutine.
+	if err := stream.handleStreamFrame(missing, now); err != nil {
 		t.Fatalf("queue missing reliable bytes: %v", err)
 	}
 	var result readCallResult

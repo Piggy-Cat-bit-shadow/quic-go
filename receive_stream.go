@@ -35,7 +35,11 @@ type ReceiveStream struct {
 
 	// Set once we read the io.EOF or the cancellation error.
 	// Note that for local cancellations, this doesn't necessarily mean that we know the final offset yet.
-	errorRead           bool
+	errorRead bool
+	// eofRead records that the result read was io.EOF (and not a cancellation
+	// error). It is set together with errorRead. Once set, the final result of
+	// the stream must not be replaced by a later cancellation or shutdown.
+	eofRead             bool
 	completed           bool // set once we've called streamSender.onStreamCompleted
 	cancelledRemotely   bool
 	cancelledLocally    bool
@@ -165,14 +169,20 @@ func (s *ReceiveStream) isNewlyCompleted() bool {
 }
 
 func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnWindowUpdate bool, _ int, _ error) {
-	if s.currentFrameIsLast && s.currentFrame == nil {
-		s.errorRead = true
-		return false, false, 0, io.EOF
+	// Once the final read result was delivered, keep returning that same
+	// result. In particular, EOF stays EOF after CancelRead or
+	// closeForShutdown; those only drop frame buffers that can no longer be
+	// read, they don't rewrite the protocol result.
+	if s.errorRead {
+		if s.eofRead {
+			return false, false, 0, io.EOF
+		}
+		return false, false, 0, s.cancellationErrorLocked()
 	}
 	if s.cancelledLocally || s.isRemoteCancellationEffective() {
 		s.errorRead = true
 		s.releaseUnconsumedFramesLocked()
-		return false, false, 0, s.cancelErr
+		return false, false, 0, s.cancellationErrorLocked()
 	}
 	if s.closeForShutdownErr != nil {
 		return false, false, 0, s.closeForShutdownErr
@@ -196,7 +206,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			if s.cancelledLocally || s.isRemoteCancellationEffective() {
 				s.errorRead = true
 				s.releaseUnconsumedFramesLocked()
-				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
+				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancellationErrorLocked()
 			}
 
 			deadline := s.deadline
@@ -264,15 +274,27 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 				done()
 			}
 			s.errorRead = true
+			s.eofRead = true
 			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, io.EOF
 		}
 	}
 	if s.isRemoteCancellationEffective() {
 		s.errorRead = true
 		s.releaseUnconsumedFramesLocked()
-		return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
+		return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancellationErrorLocked()
 	}
 	return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, nil
+}
+
+// cancellationErrorLocked returns the cancellation error selected for this
+// stream. cancelErr is set before errorRead/cancelledLocally can make a
+// cancellation effective; keep the error interface's dynamic value valid even
+// if that invariant is ever violated instead of returning a typed nil.
+func (s *ReceiveStream) cancellationErrorLocked() error {
+	if s.cancelErr != nil {
+		return s.cancelErr
+	}
+	return fmt.Errorf("quic: stream %d completed without a cancellation error", s.streamID)
 }
 
 // isRemoteCancellationEffective returns whether the stream was cancelled remotely
@@ -305,12 +327,15 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 	var deadlineTimer *time.Timer
 
 	for {
-		if s.currentFrameIsLast && s.currentFrame == nil {
-			return 0, io.EOF
+		if s.errorRead {
+			if s.eofRead {
+				return 0, io.EOF
+			}
+			return 0, s.cancellationErrorLocked()
 		}
 		if s.cancelledLocally || s.isRemoteCancellationEffective() {
 			s.releaseUnconsumedFramesLocked()
-			return 0, s.cancelErr
+			return 0, s.cancellationErrorLocked()
 		}
 		if s.closeForShutdownErr != nil {
 			return 0, s.closeForShutdownErr
@@ -436,9 +461,15 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 	if s.closeForShutdownErr != nil {
 		return false
 	}
+	if s.errorRead {
+		// Read already returned the final result (io.EOF or a cancellation
+		// error). CancelRead after io.EOF is documented to be a no-op, and it
+		// must not discard that result by changing cancelledLocally.
+		return false
+	}
 	s.cancelledLocally = true
 	s.releaseUnconsumedFramesLocked()
-	if s.errorRead || s.cancelledRemotely {
+	if s.cancelledRemotely {
 		// Read or Peek might be waiting for data up to the reliable size
 		s.signalRead()
 		return false
@@ -479,10 +510,11 @@ func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monot
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
-	if s.cancelledLocally || (s.cancelledRemotely && s.isRemoteCancellationEffective()) {
-		// The application cancelled reading, or a remote reset is already
-		// effective, so this frame will never be queued in the frame sorter.
-		// Return the pooled StreamFrame buffer the parser handed us.
+	if s.cancelledLocally || s.errorRead || (s.cancelledRemotely && s.isRemoteCancellationEffective()) {
+		// The application cancelled reading, the final read result was already
+		// consumed, or a remote reset is already effective, so this frame will
+		// never be queued in the frame sorter. Return the pooled StreamFrame
+		// buffer the parser handed us.
 		frame.PutBack()
 		return nil
 	}
@@ -614,6 +646,12 @@ func (s *ReceiveStream) closeForShutdown(err error) {
 // read: the current popped frame and all frames still waiting in the sorter.
 // The caller must hold s.mutex. It is called on local cancel, shutdown, and
 // once a remote RESET has made the reliable prefix fully read.
+//
+// It only releases buffer ownership. It deliberately leaves
+// currentFrameIsLast untouched: that flag still describes whether the stream
+// reached its FIN. readImpl/peekImpl decide the final result from errorRead,
+// eofRead and the cancellation state instead of treating a released frame as
+// an end of stream.
 func (s *ReceiveStream) releaseUnconsumedFramesLocked() {
 	if s.currentFrameDone != nil {
 		done := s.currentFrameDone
@@ -621,7 +659,6 @@ func (s *ReceiveStream) releaseUnconsumedFramesLocked() {
 		done()
 	}
 	s.currentFrame = nil
-	s.currentFrameIsLast = false
 	s.frameQueue.ReleaseAll()
 }
 

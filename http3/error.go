@@ -49,14 +49,29 @@ func (e *Error) Is(target error) bool {
 	return ok && e.ErrorCode == t.ErrorCode && e.Remote == t.Remote
 }
 
+// invalidNilError turns a nil pointer stored in a non-nil error interface
+// into a regular printable error. Such a value is neither nil nor usable:
+// calling Error/Unwrap on it panics, so it must never be returned to callers
+// (and must not be mistaken for success). The result does not wrap the broken
+// value, so unwrapping it can never reach the nil pointer again.
+func invalidNilError(name string) error {
+	return fmt.Errorf("http3: internal error: nil %s in error chain", name)
+}
+
 func maybeReplaceError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := errors.AsType[*Error](err); ok {
+	if e, ok := errors.AsType[*Error](err); ok {
+		if e == nil {
+			return invalidNilError("*http3.Error")
+		}
 		return err
 	}
 	if e, ok := errors.AsType[*quic.StreamError](err); ok {
+		if e == nil {
+			return invalidNilError("*quic.StreamError")
+		}
 		return &Error{
 			Remote:    e.Remote,
 			ErrorCode: ErrCode(e.ErrorCode),
@@ -64,6 +79,9 @@ func maybeReplaceError(err error) error {
 		}
 	}
 	if e, ok := errors.AsType[*quic.ApplicationError](err); ok {
+		if e == nil {
+			return invalidNilError("*quic.ApplicationError")
+		}
 		return &Error{
 			Remote:       e.Remote,
 			ErrorCode:    ErrCode(e.ErrorCode),

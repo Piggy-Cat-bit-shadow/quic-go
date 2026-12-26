@@ -9,7 +9,13 @@ import (
 	"github.com/sagernet/quic-go"
 )
 
-const streamDatagramQueueLen = 32
+// streamDatagramQueueLen bounds the inbound HTTP/3 DATAGRAM backlog for one
+// request stream. The previous 32 was smaller than a 1024-datagram burst and
+// dropped frames before the stream reader could run. 1024 accepts that burst,
+// while the queue remains strictly bounded: at a 1200-byte payload the stored
+// payload reaches about 1.23 MB per fully occupied stream (plus slice headers),
+// so raising it further needs a new per-stream retained-memory measurement.
+const streamDatagramQueueLen = 1024
 
 // stateTrackingStream is an implementation of quic.Stream that delegates
 // to an underlying stream

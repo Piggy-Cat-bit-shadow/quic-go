@@ -40,6 +40,7 @@ type stateTrackingStream struct {
 	sendStreamDone    bool
 	recvErr           error
 	datagramsRejected bool
+	cleared           bool
 
 	clearer streamClearer
 }
@@ -60,9 +61,17 @@ func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram 
 		hasData:              make(chan struct{}, 1),
 	}
 
-	context.AfterFunc(s.Context(), t.closeSend)
+	context.AfterFunc(s.Context(), t.closeOnContextDone)
 
 	return t
+}
+
+func (s *stateTrackingStream) maybeClearStreamLocked() {
+	if s.cleared || !s.sendStreamDone || s.recvErr == nil || s.clearer == nil {
+		return
+	}
+	s.cleared = true
+	s.clearer.clearStream(s.StreamID())
 }
 
 func (s *stateTrackingStream) closeSend() {
@@ -72,10 +81,8 @@ func (s *stateTrackingStream) closeSend() {
 	// clear the stream the first time both the send
 	// and receive are finished
 	if !s.sendStreamDone {
-		if s.recvErr != nil {
-			s.clearer.clearStream(s.StreamID())
-		}
 		s.sendStreamDone = true
+		s.maybeClearStreamLocked()
 	}
 }
 
@@ -86,12 +93,33 @@ func (s *stateTrackingStream) closeReceive(e error) {
 	// clear the stream the first time both the send
 	// and receive are finished
 	if s.recvErr == nil {
-		if s.sendStreamDone {
-			s.clearer.clearStream(s.StreamID())
-		}
 		s.recvErr = e
 		s.signalHasDatagram()
+		s.maybeClearStreamLocked()
 	}
+}
+
+// closeOnContextDone handles terminal stream completion/cancellation. The
+// underlying stream context is done when the connection is closed or the
+// stream is canceled; no further ReceiveDatagram call can make progress with
+// the request context. Discard datagrams queued but never consumed so the raw
+// connection does not retain their payloads (or this stream) indefinitely.
+// Normal reads before cancellation are untouched, and closeReceive from a
+// graceful Read EOF still leaves already-queued datagrams drainable.
+func (s *stateTrackingStream) closeOnContextDone() {
+	cause := context.Cause(s.Context())
+	if cause == nil {
+		cause = context.Canceled
+	}
+	s.mx.Lock()
+	s.queue = nil
+	if s.recvErr == nil {
+		s.recvErr = cause
+	}
+	s.signalHasDatagram()
+	s.maybeClearStreamLocked()
+	s.mx.Unlock()
+	s.closeSend()
 }
 
 func (s *stateTrackingStream) Close() error {

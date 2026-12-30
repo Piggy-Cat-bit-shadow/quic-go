@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,8 @@ type RawServerConn struct {
 
 	idleTimeout       time.Duration
 	idleTimer         *time.Timer
+	idleTimerMx       sync.Mutex
+	idleTimerClosed   bool
 	readHeaderTimeout time.Duration
 
 	serverContext  context.Context
@@ -55,21 +58,34 @@ func newRawServerConn(
 		c.idleTimer = time.AfterFunc(idleTimeout, func() {
 			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
 		})
+		context.AfterFunc(conn.Context(), c.stopIdleTimer)
 	}
 	return c
 }
 
+func (c *RawServerConn) stopIdleTimer() {
+	c.idleTimerMx.Lock()
+	c.idleTimerClosed = true
+	if c.idleTimer != nil {
+		c.idleTimer.Stop()
+	}
+	c.idleTimerMx.Unlock()
+}
+
 func (c *RawServerConn) onStreamsEmpty() {
-	if c.idleTimeout > 0 {
+	if c.idleTimeout <= 0 {
+		return
+	}
+	c.idleTimerMx.Lock()
+	defer c.idleTimerMx.Unlock()
+	if !c.idleTimerClosed && c.rawConn.conn.Context().Err() == nil {
 		c.idleTimer.Reset(c.idleTimeout)
 	}
 }
 
 // CloseWithError closes the connection with the given error code and message.
 func (c *RawServerConn) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
-	if c.idleTimer != nil {
-		c.idleTimer.Stop()
-	}
+	c.stopIdleTimer()
 	return c.rawConn.CloseWithError(code, msg)
 }
 

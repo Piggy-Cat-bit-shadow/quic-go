@@ -85,6 +85,10 @@ type msClient struct {
 }
 
 func msSetup(t *testing.T, streams int) *msClient {
+	return msSetupWithIdleTimeout(t, streams, 0)
+}
+
+func msSetupWithIdleTimeout(t *testing.T, streams int, idleTimeout time.Duration) *msClient {
 	t.Helper()
 	state := &msState{handles: make(chan *msHandle, streams)}
 	cert := h3m05Cert()
@@ -94,7 +98,7 @@ func msSetup(t *testing.T, streams int) *msClient {
 		t.Fatal(err)
 	}
 	gate := &h3m05Gate{UDPConn: udp, release: make(chan struct{})}
-	server := &Server{Handler: msHandler(state), EnableDatagrams: true, TLSConfig: serverTLS, QUICConfig: &quic.Config{EnableDatagrams: true, HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 30 * time.Second}}
+	server := &Server{Handler: msHandler(state), EnableDatagrams: true, IdleTimeout: idleTimeout, TLSConfig: serverTLS, QUICConfig: &quic.Config{EnableDatagrams: true, HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 30 * time.Second}}
 	go func() { _ = server.Serve(gate) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{NextProtoH3}}

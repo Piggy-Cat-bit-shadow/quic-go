@@ -138,6 +138,15 @@ func TestGOAWAYLastOldStreamExitDoesNotEvictReplacementPoolEntry(t *testing.T) {
 	if oldClient == nil {
 		t.Fatal("the first request did not install a pool entry")
 	}
+	// Inspecting the pool entry's transport/ClientConn fields here needs the
+	// same happens-before edge a normal request gets from <-cl.dialing. The
+	// getClient goroutine writes conn, dialErr and clientConn before closing
+	// dialing; newClientConn's writes happen before that as well.
+	select {
+	case <-oldClient.dialing:
+	case <-ctx.Done():
+		t.Fatalf("old connection's dial did not finish: %v", context.Cause(ctx))
+	}
 	oldClientConn, ok := oldClient.clientConn.(*ClientConn)
 	if !ok {
 		t.Fatalf("pool entry has clientConn type %T, want *ClientConn", oldClient.clientConn)

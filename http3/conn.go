@@ -80,6 +80,7 @@ func newRawConn(
 	if qlogger != nil {
 		context.AfterFunc(quicConn.Context(), c.RemoveQlogProducer)
 	}
+	context.AfterFunc(quicConn.Context(), c.closeAllStreams)
 	return c
 }
 
@@ -184,6 +185,12 @@ func (c *rawConn) TrackStream(str *quic.Stream) *stateTrackingStream {
 	c.streamMx.Lock()
 	c.streams[str.StreamID()] = hstr
 	c.streamMx.Unlock()
+	hstr.armContextCallback()
+	if c.conn.Context().Err() != nil {
+		// A terminal connection close may have swept the map before this
+		// insertion became visible. Re-sweep if the context was already done.
+		c.closeAllStreams()
+	}
 	return hstr
 }
 
@@ -225,6 +232,18 @@ func (c *rawConn) clearStream(id quic.StreamID) {
 	}
 }
 
+func (c *rawConn) closeAllStreams() {
+	c.streamMx.Lock()
+	streams := make([]*stateTrackingStream, 0, len(c.streams))
+	for _, stream := range c.streams {
+		streams = append(streams, stream)
+	}
+	c.streamMx.Unlock()
+	for _, stream := range streams {
+		stream.closeForConnection()
+	}
+}
+
 func (c *rawConn) HasActiveStreams() bool {
 	c.streamMx.Lock()
 	defer c.streamMx.Unlock()
@@ -233,7 +252,9 @@ func (c *rawConn) HasActiveStreams() bool {
 }
 
 func (c *rawConn) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
-	return c.conn.CloseWithError(code, msg)
+	err := c.conn.CloseWithError(code, msg)
+	c.closeAllStreams()
+	return err
 }
 
 func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer bool) {

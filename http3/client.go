@@ -322,7 +322,7 @@ func (c *ClientConn) Settings() *Settings {
 // CloseWithError closes the connection with the given error code and message.
 // It is invalid to call this function after the connection was closed.
 func (c *ClientConn) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
-	return c.conn.CloseWithError(code, msg)
+	return c.rawConn.CloseWithError(code, msg)
 }
 
 // Context returns a context that is cancelled when the connection is closed.
